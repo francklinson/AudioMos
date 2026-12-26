@@ -128,9 +128,6 @@ AudioMOS/
 - Python 3.12+
 - Node.js 18+
 - CUDA 12.8+ (推荐，用于 GPU 加速)
-- NVIDIA GPU 建议 24GB VRAM（流式转录需 vLLM）
-
-> 📖 ASR 语音识别 & 流式转录的完整环境需求请参阅 [docs/ASR_ENVIRONMENT.md](docs/ASR_ENVIRONMENT.md)
 
 ### 安装步骤
 
@@ -380,7 +377,7 @@ python3 tests/complete_test_suite.py
 2. **模型加载失败**
    - 检查模型文件是否完整（运行 `./start.sh` 会自动检查）
    - 检查磁盘空间是否充足
-   - 查看日志：`logs/audiomos.log`
+   - 查看日志：`logs/unified.log`
 
 3. **参考音频匹配失败**
    - 确保参考音频已正确上传

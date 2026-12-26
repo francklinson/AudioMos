@@ -1,0 +1,3 @@
+{"sample_id": "shibuya-scramble-crossing", "data_path": "./samples/shibuya-scramble-crossing.mp3", "model": "KAN #2", "file_exists": true, "PQ": 5.809380054473877, "PC": 5.489905834197998, "CE": 4.283271312713623, "CU": 4.722018718719482}
+{"sample_id": "shibuya-scramble-crossing", "data_path": "./samples/shibuya-scramble-crossing.mp3", "model": "KAN #2", "file_exists": true, "PQ": 5.809380054473877, "PC": 5.489905834197998, "CE": 4.283271312713623, "CU": 4.722018718719482}
+{"sample_id": "sample-not-exists", "data_path": "./samples/sample-not-exists.mp3", "model": "KAN #2", "file_exists": false, "PQ": 0.0, "PC": 0.0, "CE": 0.0, "CU": 0.0}

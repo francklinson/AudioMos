@@ -131,10 +131,36 @@ class UTMOSCore:
             self._log(f"  错误详情: {traceback.format_exc()}")
             return 0.0
     
+    # 分块批量推理的每块文件数：控制同时驻留显存的样本数，避免 OOM。
+    # 模型内部会对每个样本做 4 路 melspec(512x512)x2 + wav2vec2，单样本显存
+    # 开销较高，故每块不宜过大；batch_size 进一步控制一次前向的样本数。
+    CHUNK_SIZE = 32
+    CHUNK_BATCH_SIZE = 4
+
+    def _load_audio_array(self, file_path: str):
+        """加载单个音频为 16k 单声道 float32 numpy 数组，失败返回 1s 静音占位。"""
+        import soundfile as sf
+        import librosa
+        try:
+            audio, sr = sf.read(file_path)
+            if len(audio.shape) > 1:
+                audio = audio[:, 0]  # 取单声道
+            if sr != 16000:
+                audio = librosa.resample(audio, orig_sr=sr, target_sr=16000)
+            return audio.astype(np.float32)
+        except Exception as e:
+            self._log(f"  ✗ 加载失败 {Path(file_path).name}: {e}")
+            return np.zeros(16000, dtype=np.float32)  # 1s静音占位
+
     def predict_files(self, file_list: List[str]) -> Dict[str, List[float]]:
         """
-        预测多个文件的MOS分数（批量推理优化版）
-        预加载所有音频为numpy数组，一次批量推理而非逐文件循环。
+        预测多个文件的MOS分数（分块批量推理版）。
+
+        为避免 OOM，不再把所有音频一次性 pad 成巨大的 (N, max_len) 矩阵
+        （长音频会让该矩阵占用数十 GB 内存，且送入 GPU 后显存爆炸），
+        而是按 CHUNK_SIZE 分块加载与推理，每块处理完立即释放显存。
+        模型内部本身就会 extend_audio + select_random_start 只取固定时长
+        片段，因此输入只需原始长度的音频即可，无需外部 pad 到等长。
 
         Args:
             file_list: 音频文件路径列表
@@ -142,77 +168,76 @@ class UTMOSCore:
         Returns:
             包含UTMOS分数的字典
         """
-        import soundfile as sf
-        import librosa
-
         total_start = time.time()
         self._log(f"\n{'=' * 60}")
-        self._log(f"[UTMOS] 批量预测开始 (批量推理模式)")
+        self._log(f"[UTMOS] 批量预测开始 (分块批量推理模式)")
         self._log(f"  文件数量: {len(file_list)}")
+        self._log(f"  分块大小: {self.CHUNK_SIZE} (batch_size={self.CHUNK_BATCH_SIZE})")
         self._log(f"{'=' * 60}")
 
         if not file_list:
             return {"utmos": []}
 
-        # 预加载所有音频到numpy数组（一次I/O，消除逐文件加载开销）
-        audios = []
-        for file_path in file_list:
+        import gc
+
+        utmos_scores: List[float] = []
+        fail_count = 0
+        n = len(file_list)
+
+        for chunk_start in range(0, n, self.CHUNK_SIZE):
+            chunk_files = file_list[chunk_start:chunk_start + self.CHUNK_SIZE]
+            # 仅加载本块音频，按本块最长长度 pad（远小于全量 max_len）
+            audios = [self._load_audio_array(fp) for fp in chunk_files]
+            max_len = max(len(a) for a in audios)
+            chunk = np.zeros((len(audios), max_len), dtype=np.float32)
+            for i, a in enumerate(audios):
+                chunk[i, :len(a)] = a
+            del audios
+
+            self._log(f"\n[UTMOS] 处理 {chunk_start + 1}-{chunk_start + len(chunk_files)}/{n}"
+                      f"  shape={chunk.shape} 最大长度={max_len/16000:.1f}s")
+
             try:
-                audio, sr = sf.read(file_path)
-                if len(audio.shape) > 1:
-                    audio = audio[:, 0]  # 取单声道
-                if sr != 16000:
-                    audio = librosa.resample(audio, orig_sr=sr, target_sr=16000)
-                audios.append(audio.astype(np.float32))
+                scores = self.model.predict(
+                    data=chunk,
+                    sr=16000,
+                    device=self.device,
+                    batch_size=min(self.CHUNK_BATCH_SIZE, len(chunk_files)),
+                    num_workers=0,
+                    verbose=False,
+                )
+                chunk_scores = [float(s) for s in scores]
             except Exception as e:
-                self._log(f"  ✗ 加载失败 {Path(file_path).name}: {e}")
-                audios.append(np.zeros(16000, dtype=np.float32))  # 1s静音占位
+                self._log(f"  ✗ 本块批量推理失败: {e}，回退到逐文件模式")
+                import traceback
+                self._log(f"  错误详情: {traceback.format_exc()}")
+                chunk_scores = self._predict_files_fallback(chunk_files)["utmos"]
 
-        # 按最长长度pad到等长（模型内部DataLoader会后续处理）
-        max_len = max(len(a) for a in audios)
-        batch = np.zeros((len(audios), max_len), dtype=np.float32)
-        for i, a in enumerate(audios):
-            batch[i, :len(a)] = a
+            # 标记加载失败的占位（1s 静音）预测结果，不计为成功
+            for fp, s in zip(chunk_files, chunk_scores):
+                utmos_scores.append(s)
+                if s <= 0:
+                    fail_count += 1
 
-        self._log(f"\n[UTMOS] 批量推理输入: shape={batch.shape}, "
-                  f"最大长度={max_len/16000:.1f}s")
+            # 主动释放显存，降低峰值占用
+            del chunk, scores
+            if self.device == 'cuda':
+                import torch
+                torch.cuda.empty_cache()
+            gc.collect()
 
-        try:
-            # 单次批量推理（GPU并行处理所有文件）
-            predict_start = time.time()
-            scores = self.model.predict(
-                data=batch,
-                sr=16000,
-                device=self.device,
-                batch_size=min(16, len(file_list)),
-                num_workers=0,
-                verbose=self.verbose
-            )
-            predict_time = time.time() - predict_start
+        success_count = len(utmos_scores) - fail_count
+        total_time = time.time() - total_start
+        avg_time = total_time / n if n else 0
 
-            # 转换为列表（predict返回numpy array当data为numpy时）
-            utmos_scores = [float(s) for s in scores]
-            success_count = sum(1 for s in utmos_scores if s > 0)
+        self._log(f"\n{'=' * 60}")
+        self._log(f"[UTMOS] 批量预测完成 (分块批量推理)")
+        self._log(f"  成功: {success_count}/{n}")
+        self._log(f"  总耗时: {total_time:.2f}s")
+        self._log(f"  平均耗时: {avg_time:.3f}s/文件")
+        self._log(f"{'=' * 60}")
 
-            total_time = time.time() - total_start
-            avg_time = total_time / len(file_list) if file_list else 0
-
-            self._log(f"\n{'=' * 60}")
-            self._log(f"[UTMOS] 批量预测完成 (批量推理)")
-            self._log(f"  成功: {success_count}/{len(file_list)}")
-            self._log(f"  批量推理耗时: {predict_time:.2f}s")
-            self._log(f"  总耗时: {total_time:.2f}s")
-            self._log(f"  平均耗时: {avg_time:.3f}s/文件")
-            self._log(f"  加速比(预期): ~{_estimate_speedup(len(file_list))}×")
-            self._log(f"{'=' * 60}")
-
-            return {"utmos": utmos_scores}
-        except Exception as e:
-            self._log(f"  ✗ 批量推理失败: {e}，回退到逐文件模式")
-            import traceback
-            self._log(f"  错误详情: {traceback.format_exc()}")
-            # 回退到逐文件模式
-            return self._predict_files_fallback(file_list)
+        return {"utmos": utmos_scores}
 
     def _predict_files_fallback(self, file_list: List[str]) -> Dict[str, List[float]]:
         """回退到逐文件预测模式（批量推理失败时使用）"""

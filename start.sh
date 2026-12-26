@@ -6,6 +6,12 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$SCRIPT_DIR"
 # 读取配置文件中的端口
 CONFIG_FILE="$SCRIPT_DIR/config/config.yaml"
+# 加载敏感配置（JWT 签名密钥等）。.env.secret 已被 .gitignore 忽略；
+# config.yaml 中 secret_key 保持哨兵值，真实密钥只经此文件注入（2026-11-21 安全评审修复）。
+if [ -z "$AUDIOMOS_SECRET_KEY" ] && [ -f "$SCRIPT_DIR/.env.secret" ]; then
+    # shellcheck disable=SC1091
+    . "$SCRIPT_DIR/.env.secret"
+fi
 # 从 YAML 文件读取端口的函数
 read_yaml_value() {
     local file="$1"
@@ -242,6 +248,122 @@ echo ""
 # PID 文件路径
 BACKEND_PID_FILE="$SCRIPT_DIR/.backend.pid"
 
+# AI 听诊依赖：audio.cpp 推理服务（端口 8391，ming3_diag 听审模型）
+AUDIOCPP_DIR="/mnt/test/scripts/VersTTS/audiocpp-test"
+AUDIOCPP_PID_FILE="$SCRIPT_DIR/.audiocpp.pid"
+
+# 启动 audio.cpp 服务（已在运行则跳过；失败不阻塞主服务——听诊功能不可用但评分正常）
+# 2026-12-05 自适应选卡：audiocpp 的 device 是启动时静态写死的（不支持运行时自动选卡），
+# 此前固定 device 3 被其他进程挤占后 ming3_diag 加载即 503。现启动前用 nvidia-smi 选
+# 当前空闲显存最大的卡，渲染生成 server_audiocity.runtime.json 再启动；静态
+# server_audiocity.json 保留为模板（其 device 字段会被运行时覆盖）。
+start_audiocpp() {
+    if curl -s --max-time 2 http://127.0.0.1:8391/health > /dev/null 2>&1; then
+        echo "✅ AI 听诊服务已在运行 (:8391)"
+        return 0
+    fi
+    if [ ! -x "$AUDIOCPP_DIR/audiocpp_server" ]; then
+        echo "⚠️  audio.cpp 服务未找到: $AUDIOCPP_DIR/audiocpp_server"
+        echo "   AI 听诊功能将不可用（评分功能不受影响）"
+        return 0
+    fi
+    # ── 选最闲卡：空闲显存最大的 GPU（无 nvidia-smi/无 GPU 时回退 device 0）──
+    local AUDIOCPP_DEVICE=0
+    if command -v nvidia-smi > /dev/null 2>&1; then
+        local best_free=0
+        while IFS=',' read -r idx free_mb; do
+            free_mb=$((free_mb))
+            if [ "$free_mb" -gt "$best_free" ]; then
+                best_free=$free_mb
+                AUDIOCPP_DEVICE=$idx
+            fi
+        done < <(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')
+        echo "AI 听诊选卡: GPU $AUDIOCPP_DEVICE (空闲 ${best_free}MiB)"
+    fi
+    # ── 渲染运行时配置：顶层 device 与听检引擎的 per-model device 统一覆盖 ──
+    local RUNTIME_CFG="$AUDIOCPP_DIR/server_audiocity.runtime.json"
+    if command -v python3 > /dev/null 2>&1; then
+        if ! python3 - "$AUDIOCPP_DIR/server_audiocity.json" "$RUNTIME_CFG" "$AUDIOCPP_DEVICE" << 'PYEOF'
+import json, sys
+src, dst, device = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with open(src) as f:
+    cfg = json.load(f)
+cfg["device"] = device
+# 听检引擎（ming3_diag/jev_probe）显式钉卡（模板里带 device 字段），
+# 与顶层 device 保持一致，避免顶层换卡后引擎还留在旧卡上。
+for m in cfg.get("models", []):
+    if m.get("id") in ("ming3_diag", "jev_probe"):
+        m["device"] = device
+with open(dst, "w") as f:
+    json.dump(cfg, f, ensure_ascii=False, indent=2)
+PYEOF
+        then
+            echo "⚠️  运行时配置渲染失败，回退使用静态 server_audiocity.json"
+            RUNTIME_CFG="server_audiocity.json"
+        fi
+    else
+        echo "⚠️  python3 不可用，回退使用静态 server_audiocity.json"
+        RUNTIME_CFG="server_audiocity.json"
+    fi
+    echo "启动 AI 听诊服务 (audio.cpp :8391, 配置: $RUNTIME_CFG)..."
+    pushd "$AUDIOCPP_DIR" > /dev/null
+    setsid nohup ./audiocpp_server --config "$RUNTIME_CFG" \
+        > /tmp/audiocpp_8391.log 2>&1 < /dev/null &
+    echo $! > "$AUDIOCPP_PID_FILE"
+    popd > /dev/null
+    local count=0
+    while [ $count -lt 30 ]; do
+        if curl -s --max-time 2 http://127.0.0.1:8391/health > /dev/null 2>&1; then
+            echo "✅ AI 听诊服务就绪 (:8391)"
+            return 0
+        fi
+        sleep 1
+        count=$((count + 1))
+    done
+    echo "⚠️  AI 听诊服务启动超时（30s），听诊功能暂不可用"
+    echo "   查看: tail -20 /tmp/audiocpp_8391.log"
+    return 0
+}
+
+# 停止 audio.cpp 服务
+stop_audiocpp() {
+    if [ -f "$AUDIOCPP_PID_FILE" ]; then
+        local pid=$(cat "$AUDIOCPP_PID_FILE")
+        # 2026-11-21 评审修复：原来只判 PID 存在就 kill 进程组，机器重启后 PID 复用
+        # 会误杀无关进程。现校验进程名确为 audiocpp_server（与下方端口兜底逻辑一致）。
+        local pname=$(ps -p "$pid" -o comm= 2>/dev/null)
+        if [ -n "$pname" ] && [ "$pname" = "audiocpp_server" ]; then
+            echo "停止 AI 听诊服务 (PID: $pid)..."
+            kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null
+            sleep 2
+            kill -9 -- -"$pid" 2>/dev/null || true
+        elif [ -n "$pname" ]; then
+            echo "⚠️  .audiocpp.pid 中的 PID $pid 现为 $pname（非 audiocpp_server），跳过清理"
+        fi
+        rm -f "$AUDIOCPP_PID_FILE"
+    fi
+    # 端口兜底清理（仅 audiocpp_server 进程）
+    local port_pid=$(lsof -ti :8391 -sTCP:LISTEN 2>/dev/null)
+    if [ -n "$port_pid" ]; then
+        for pid in $port_pid; do
+            local pname=$(ps -p "$pid" -o comm= 2>/dev/null)
+            if [ "$pname" = "audiocpp_server" ]; then
+                echo "清理 8391 残留进程 (PID: $pid)"
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+        done
+    fi
+}
+
+# 查询 audio.cpp 服务状态
+audiocpp_status() {
+    if curl -s --max-time 2 http://127.0.0.1:8391/health > /dev/null 2>&1; then
+        echo "✅ AI 听诊服务: 运行中 (:8391)"
+    else
+        echo "❌ AI 听诊服务: 未运行（听诊功能不可用）"
+    fi
+}
+
 # 显示帮助信息
 show_help() {
     echo "================================"
@@ -251,7 +373,7 @@ show_help() {
     echo "用法: ./start.sh [命令] [选项]"
     echo ""
     echo "命令:"
-    echo "  start           启动服务"
+    echo "  start           启动服务（含 AI 听诊 audio.cpp :8391）"
     echo "  stop            停止所有服务"
     echo "  restart         重启服务"
     echo "  status          查看服务状态"
@@ -261,7 +383,6 @@ show_help() {
     echo "选项:"
     echo "  --port <port>   指定端口"
     echo "  --host <host>   指定地址"
-    echo "  --https         启用HTTPS（开发用自签名证书，麦克风录音需要）"
     echo ""
     echo ""
     echo "当前配置:"
@@ -327,19 +448,15 @@ show_status() {
 
     if [ "$status" = "running" ]; then
         local _pid="$(cat "$SCRIPT_DIR/.server.pid" 2>/dev/null || cat "$BACKEND_PID_FILE" 2>/dev/null || echo "?")"
-        local _proto="http"
-        if [ "${AUDIOMOS_HTTPS:-0}" = "1" ]; then _proto="https"; fi
         echo "✅ AudioMOS 服务: 运行中 (PID: $_pid)"
-        echo "   地址: $_proto://$BACKEND_HOST:$BACKEND_PORT"
+        echo "   地址: http://$BACKEND_HOST:$BACKEND_PORT"
         echo ""
-        echo "📡 前端页面: $_proto://$BACKEND_HOST:$BACKEND_PORT"
-        echo "📚 API文档:  $_proto://$BACKEND_HOST:$BACKEND_PORT/docs"
+        echo "📡 前端页面: http://$BACKEND_HOST:$BACKEND_PORT"
+        echo "📚 API文档:  http://$BACKEND_HOST:$BACKEND_PORT/docs"
     elif [ "$status" = "backend_only" ]; then
         local _pid="$(cat "$BACKEND_PID_FILE" 2>/dev/null || echo "?")"
-        local _proto="http"
-        if [ "${AUDIOMOS_HTTPS:-0}" = "1" ]; then _proto="https"; fi
         echo "✅ 后端服务: 运行中 (PID: $_pid)"
-        echo "   地址: $_proto://$BACKEND_HOST:$BACKEND_PORT"
+        echo "   地址: http://$BACKEND_HOST:$BACKEND_PORT"
         echo ""
         echo "❌ 后端服务: 未运行"
         echo ""
@@ -532,7 +649,62 @@ check_models() {
     fi
     echo ""
 
-    # 5. 检查Scoreq模型 (通过Python检查)
+    # 5. 检查DNSMOS-C / DNSMOSPro模型 (无参考MOS, 各3个checkpoint)
+    echo "🔍 检查 DNSMOS-C / DNSMOSPro 模型..."
+    echo "   说明: 无参考语音质量评估 (torch.jit脚本化模型, 各3个checkpoint)"
+    echo ""
+    echo "   检查路径:"
+    echo "      DNSMOS-C:    $SCRIPT_DIR/models/DNSMOS-C/<子目录>/model_best.pt"
+    echo "      DNSMOSPro:   $SCRIPT_DIR/models/DNSMOSPro/<子目录>/model_best.pt"
+    echo ""
+
+    # DNSMOS-C 子目录: NISQA / BVCC / Tencent
+    local dnsmosc_subs="NISQA BVCC Tencent"
+    # DNSMOSPro 子目录: NISQA / BVCC / VCC2018
+    local dnsmospro_subs="NISQA BVCC VCC2018"
+    local dnsmosc_pro_ok=true
+    local missing_ckpts=()
+
+    echo "   检查 DNSMOS-C checkpoints:"
+    for sub in $dnsmosc_subs; do
+        local ckpt="$SCRIPT_DIR/models/DNSMOS-C/$sub/model_best.pt"
+        if [ -f "$ckpt" ]; then
+            local ckpt_size=$(du -sh "$ckpt" 2>/dev/null | cut -f1)
+            echo "      ✅ DNSMOS-C/$sub ($ckpt_size)"
+        else
+            echo "      ❌ DNSMOS-C/$sub 缺失"
+            echo "         期望路径: $ckpt"
+            dnsmosc_pro_ok=false
+            missing_ckpts+=("DNSMOS-C/$sub")
+        fi
+    done
+
+    echo "   检查 DNSMOSPro checkpoints:"
+    for sub in $dnsmospro_subs; do
+        local ckpt="$SCRIPT_DIR/models/DNSMOSPro/$sub/model_best.pt"
+        if [ -f "$ckpt" ]; then
+            local ckpt_size=$(du -sh "$ckpt" 2>/dev/null | cut -f1)
+            echo "      ✅ DNSMOSPro/$sub ($ckpt_size)"
+        else
+            echo "      ❌ DNSMOSPro/$sub 缺失"
+            echo "         期望路径: $ckpt"
+            dnsmosc_pro_ok=false
+            missing_ckpts+=("DNSMOSPro/$sub")
+        fi
+    done
+
+    echo ""
+    echo "   汇总:"
+    if $dnsmosc_pro_ok; then
+        echo "      ✅ DNSMOS-C / DNSMOSPro 模型已就绪 (6个checkpoint)"
+    else
+        echo "      ⚠️  DNSMOS-C / DNSMOSPro 部分checkpoint缺失 (可选依赖)"
+        echo "      缺失: ${missing_ckpts[*]}"
+        echo "      说明: 缺失的子指标将返回0分，不影响其它指标"
+    fi
+    echo ""
+
+    # 6. 检查Scoreq模型 (通过Python检查)
     echo "🔍 检查 Scoreq 模块..."
     echo "   说明: 语音质量评估模块"
     echo ""
@@ -548,7 +720,7 @@ check_models() {
     fi
     echo ""
 
-    # 6. 检查speechmetrics (通过Python检查)
+    # 7. 检查speechmetrics (通过Python检查)
     echo "🔍 检查 SpeechMetrics 模块..."
     echo "   说明: 语音质量评估指标库 (STOI/SISDR等)"
     echo ""
@@ -563,7 +735,7 @@ check_models() {
     fi
     echo ""
 
-    # 7. 检查UTMOS模型
+    # 8. 检查UTMOS模型
     echo "🔍 检查 UTMOS 模型..."
     echo "   说明: UTokyo-SaruLab MOS预测系统 (VoiceMOS 2024第一名)"
     echo ""
@@ -620,7 +792,7 @@ check_models() {
     fi
     echo ""
 
-    # 8. 检查wav2vec2模型 (UTMOS依赖)
+    # 9. 检查wav2vec2模型 (UTMOS依赖)
     echo "🔍 检查 wav2vec2 模型 (UTMOS依赖)..."
     echo "   说明: facebook/wav2vec2-base (UTMOS的SSL编码器依赖)"
     echo ""
@@ -649,7 +821,7 @@ check_models() {
     fi
     echo ""
 
-    # 9. 检查timm模型 (UTMOS依赖)
+    # 10. 检查timm模型 (UTMOS依赖)
     echo "🔍 检查 timm 模型 (UTMOS依赖)..."
     echo "   说明: tf_efficientnetv2_s.in21k_ft_in1k (UTMOS的多谱图模型依赖)"
     echo ""
@@ -678,246 +850,6 @@ check_models() {
     echo ""
 
     # ========================
-    # 10. 检查降噪算法环境与模型
-    # ========================
-    echo "🔍 检查降噪算法环境与模型..."
-    echo "   说明：包含 SpeechBrain / ClearerVoice 等"
-    echo ""
-
-    local denoise_all_ok=true
-
-    # 10a. 检查 Python 依赖库
-    echo "   📦 依赖库检查:"
-    local denoise_deps=(
-        "speechbrain:SpeechBrain 深度学习语音工具包"
-        "torch:PyTorch 深度学习框架"
-        "librosa:音频信号处理库"
-        "soundfile:音频文件读写"
-        "onnxruntime:ONNX Runtime 推理引擎"
-        "pesq:PESQ 语音质量评估"
-        "pystoi:STOI 短时可懂度评估"
-        "clearvoice:ClearVoice 降噪推理平台(阿里达摩院)"
-    )
-    for dep_entry in "${denoise_deps[@]}"; do
-        local dep_module="${dep_entry%%:*}"
-        local dep_desc="${dep_entry##*:}"
-        if source .venv/bin/activate && python -c "import $dep_module" 2>/dev/null; then
-            echo "      ✅ $dep_module ($dep_desc)"
-        else
-            echo "      ❌ $dep_module ($dep_desc)"
-            denoise_all_ok=false
-            all_ready=false
-        fi
-    done
-
-    # modelscope 单独检查（已知有 datasets 兼容性问题）
-    if source .venv/bin/activate && python -c "
-import datasets
-if not hasattr(datasets, 'LargeList'):
-    class _LargeListStub(list): pass
-    datasets.LargeList = _LargeListStub
-import modelscope
-print('OK')
-" 2>/dev/null | grep -q "OK"; then
-        echo "      ✅ modelscope (ModelScope 模型库)"
-    else
-        echo "      ⚠️  modelscope (ModelScope 模型库) — 已打兼容补丁，按需使用"
-    fi
-
-    echo ""
-
-    # 10b. 检查 SpeechBrain 模型
-    echo "   🧠 SpeechBrain 降噪模型:"
-    local sb_model_dir="$SCRIPT_DIR/models/speechbrain"
-
-    local sb_models=(
-        "metricgan-plus-voicebank/enhance_model.ckpt:MetricGAN+ 语音增强"
-        "sepformer-wham-enhancement/encoder.ckpt:SepFormer WHAM 语音分离"
-        "sepformer-whamr-enhancement/encoder.ckpt:SepFormer WHAMR 语音分离"
-    )
-    for model_entry in "${sb_models[@]}"; do
-        local model_file="${model_entry%%:*}"
-        local model_desc="${model_entry##*:}"
-        local full_path="$sb_model_dir/$model_file"
-        if [ -f "$full_path" ]; then
-            # 使用 -L 参数跟随符号链接，获取实际文件大小
-            local model_dir="$(dirname "$full_path")"
-            local model_size=$(du -shL "$model_dir" 2>/dev/null | cut -f1)
-            echo "      ✅ $model_desc ($model_size)"
-        else
-            echo "      ⚠️  $model_desc — 首次使用自动下载"
-        fi
-    done
-    echo ""
-
-    # 10c. 检查 ClearVoice 模型 (FRCRN/MossFormer/MossFormer2)
-    echo "   🎙️  ClearVoice 降噪模型 (阿里达摩院):"
-    local cv_model_dir="$SCRIPT_DIR/models/clearvoice"
-
-    # 检查全部 5 个 ClearVoice 模型
-    local cv_models=(
-        "FRCRN_SE_16K/last_best_checkpoint.pt:FRCRN 实时语音增强 (16kHz)"
-        "MossFormerGAN_SE_16K/last_best_checkpoint.pt:MossFormerGAN 语音增强 (16kHz)"
-        "MossFormer2_SS_16K/last_best_checkpoint.pt:MossFormer2 语音分离 (16kHz)"
-        "MossFormer2_SE_48K/last_best_checkpoint.pt:MossFormer2 语音增强 (48kHz)"
-        "MossFormer2_SR_48K/last_best_checkpoint_m.pt:MossFormer2 超分辨率 (48kHz)"
-    )
-    local cv_ok=true
-    local cv_count=0
-    local cv_total=5
-    
-    for model_entry in "${cv_models[@]}"; do
-        local model_file="${model_entry%%:*}"
-        local model_desc="${model_entry##*:}"
-        local full_path="$cv_model_dir/$model_file"
-        if [ -f "$full_path" ]; then
-            local model_size=$(du -sh "$(dirname "$full_path")" 2>/dev/null | cut -f1)
-            echo "      ✅ $model_desc — 已下载 ($model_size)"
-            ((cv_count++))
-        else
-            echo "      ❌ $model_desc — 缺失"
-            cv_ok=false
-        fi
-    done
-
-    echo ""
-    if [ $cv_count -eq $cv_total ]; then
-        echo "      ✅ ClearVoice 模型已全部就绪 ($cv_count/$cv_total)"
-        local total_size=$(du -sh "$cv_model_dir" 2>/dev/null | cut -f1)
-        echo "      总大小：$total_size"
-    elif [ $cv_count -gt 0 ]; then
-        echo "      ⚠️  ClearVoice 模型部分可用 ($cv_count/$cv_total)"
-        echo "      提示：运行 'python scripts/download_clearvoice_models.py' 下载缺失模型"
-    else
-        echo "      ❌ ClearVoice 模型全部缺失"
-        echo "      提示：运行 'python scripts/download_clearvoice_models.py' 批量下载"
-    fi
-    echo ""
-
-    # 10f. 检查降噪评估模块依赖
-    echo "   📊 降噪评估模块依赖:"
-    local eval_deps=(
-        "pesq:PESQ 有参考语音质量评估"
-        "pystoi:STOI 短时客观可懂度"
-    )
-    for dep_entry in "${eval_deps[@]}"; do
-        local dep_module="${dep_entry%%:*}"
-        local dep_desc="${dep_entry##*:}"
-        if source .venv/bin/activate && python -c "import $dep_module" 2>/dev/null; then
-            echo "      ✅ $dep_module ($dep_desc)"
-        else
-            echo "      ❌ $dep_module ($dep_desc)"
-            denoise_all_ok=false
-            all_ready=false
-        fi
-    done
-
-    # UTMOS (已在上面检查过，这里确认模块路径)
-    local utmos_denoise_ok=true
-    if source .venv/bin/activate && python -c "
-import sys
-sys.path.insert(0, '$SCRIPT_DIR/app/algorithms')
-from utmos.utmos_score import UTMOSCore
-print('OK')
-" 2>/dev/null | grep -q "OK"; then
-        echo "      ✅ UTMOS 降噪评估模块"
-    else
-        echo "      ⚠️  UTMOS 评估模块不可用"
-        utmos_denoise_ok=false
-    fi
-
-    # DNSMOS ONNX (降噪评估用)
-    local dnsmos_onnx_dir="$SCRIPT_DIR/app/algorithms/dnsmos"
-    if [ -f "$dnsmos_onnx_dir/pDNSMOS/sig_bak_ovr.onnx" ] && [ -f "$dnsmos_onnx_dir/DNSMOS/model_v8.onnx" ]; then
-        echo "      ✅ DNSMOS ONNX 模型 (降噪评估)"
-    else
-        echo "      ⚠️  DNSMOS ONNX 模型不可用"
-        utmos_denoise_ok=false
-    fi
-
-    # NISQA 降噪评估
-    local nisqa_weight_path="$SCRIPT_DIR/app/algorithms/nisqa/weights/nisqa_3000.tar"
-    if [ -f "$nisqa_weight_path" ]; then
-        local nisqa_weight_size=$(du -sh "$nisqa_weight_path" 2>/dev/null | cut -f1)
-        echo "      ✅ NISQA 权重 (降噪评估, $nisqa_weight_size)"
-    else
-        echo "      ⚠️  NISQA 权重不可用"
-    fi
-    echo ""
-
-    # 10g. CUDA 检查
-    echo "   🖥️  CUDA 设备检查:"
-    if source .venv/bin/activate && python -c "
-import torch
-print(f'CUDA:{torch.cuda.is_available()}:{torch.cuda.device_count()}:{torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"N/A\"}')
-" 2>/dev/null | grep -q "CUDA:True"; then
-        local cuda_info=$(source .venv/bin/activate && python -c "
-import torch
-print(f'{torch.cuda.get_device_name(0)} (CUDA {torch.version.cuda})')
-" 2>/dev/null)
-        echo "      ✅ CUDA 可用: $cuda_info"
-    else
-        echo "      ⚠️  CUDA 不可用，降噪算法将以 CPU 模式运行 (速度较慢)"
-    fi
-    echo ""
-
-    # 降噪汇总
-    echo "   降噪算法汇总:"
-    if $denoise_all_ok; then
-        echo "      ✅ 降噪算法核心依赖已就绪"
-    else
-        echo "      ⚠️  部分降噪算法依赖缺失 (详见上方检查)"
-    fi
-    echo ""
-
-    # ========================
-    # 11. 检查ASR语音识别模型
-    # ========================
-    echo "🔍 检查 ASR (语音识别) 模型..."
-    echo "   说明: 7个轻量化中文ASR开源模型，支持GPU加速推理"
-    echo ""
-    echo "   检查路径:"
-    echo "      项目路径: $SCRIPT_DIR/models/asr/"
-    echo ""
-
-    local asr_all_ok=true
-    local asr_models=(
-        "paraformer-large/model.pt:Paraformer-Large (840MB)"
-        "sensevoice-small/model.pt:SenseVoice-Small (893MB)"
-        "wenet-u2pp/final.pt:WeNet U2++ (468MB)"
-        "whisper-large-v3-turbo/model.safetensors:Whisper Large-v3 Turbo (1.6GB)"
-        "firered-asr2/model.pth.tar:FireRedASR2-AED (4.5GB)"
-        "qwen3-asr/model.safetensors.index.json:Qwen3-ASR-1.7B (4.5GB)"
-        "funasr-llm/model.pt:Fun-ASR-Nano 800M (2.0GB)"
-    )
-
-    for model_entry in "${asr_models[@]}"; do
-        local model_file="${model_entry%%:*}"
-        local model_desc="${model_entry##*:}"
-        local full_path="$SCRIPT_DIR/models/asr/$model_file"
-        if [ -f "$full_path" ]; then
-            local file_size=$(du -sh "$full_path" 2>/dev/null | cut -f1)
-            echo "      ✅ $model_desc ($file_size)"
-        else
-            echo "      ❌ $model_desc — 缺失"
-            echo "         期望路径: $full_path"
-            asr_all_ok=false
-            all_ready=false
-        fi
-    done
-
-    echo ""
-    if $asr_all_ok; then
-        echo "      ✅ ASR模型已全部就绪 (7/7)"
-        local asr_total=$(du -sh "$SCRIPT_DIR/models/asr/" 2>/dev/null | cut -f1)
-        echo "      总大小: $asr_total"
-    else
-        echo "      ⚠️ ASR模型不完整，请重新下载缺失的模型"
-    fi
-    echo ""
-    echo ""
-
-    # ========================
     # 汇总
     # ========================
     echo "================================"
@@ -925,9 +857,6 @@ print(f'{torch.cuda.get_device_name(0)} (CUDA {torch.version.cuda})')
         echo "  ✅ 所有核心模型已就绪"
     else
         echo "  ⚠️  部分模型缺失"
-        echo ""
-        echo "请运行以下命令下载缺失的模型:"
-        echo "  python download_denoise_models.py"
     fi
     echo "================================"
     echo ""
@@ -1029,9 +958,8 @@ start_server() {
     # 解析参数
     local server_port="$BACKEND_PORT"
     local server_host="$BACKEND_HOST"
-    local server_https=true
-
-    # 解析 --port, --host, --https 参数
+    
+    # 解析 --port 和 --host 参数
     while [[ $# -gt 0 ]]; do
         case $1 in
             --port)
@@ -1041,10 +969,6 @@ start_server() {
             --host)
                 server_host="$2"
                 shift 2
-                ;;
-            --https)
-                server_https=true
-                shift
                 ;;
             *)
                 shift
@@ -1058,6 +982,33 @@ start_server() {
     echo ""
     echo "项目路径: $SCRIPT_DIR"
     echo ""
+
+    # 先启动 AI 听诊依赖服务（audio.cpp，失败不阻塞主服务）
+    start_audiocpp
+
+    # 已运行检查：start 语义是确保单一实例，已在运行则报错退出，而非悄悄重启
+    # 检测顺序：PID 文件 -> 端口监听（兜底，防止 PID 文件丢失时漏判）
+    local existing_pid=""
+    if [ -f "$SCRIPT_DIR/.server.pid" ]; then
+        existing_pid=$(cat "$SCRIPT_DIR/.server.pid" 2>/dev/null)
+        if [ -n "$existing_pid" ] && ps -p "$existing_pid" > /dev/null 2>&1; then
+            echo "❌ 服务已在运行 (PID: $existing_pid)"
+            echo "   地址: http://$server_host:$server_port"
+            echo ""
+            echo "如需重启请使用: bash start.sh restart"
+            echo "如需停止请使用: bash start.sh stop"
+            return 1
+        fi
+    fi
+
+    local port_pid=$(lsof -ti :"$server_port" -sTCP:LISTEN 2>/dev/null)
+    if [ -n "$port_pid" ]; then
+        local port_pname=$(ps -p "$port_pid" -o comm= 2>/dev/null)
+        echo "❌ 端口 $server_port 已被占用 (PID: $port_pid, $port_pname)"
+        echo "   如非本服务残留进程，请先清理: bash start.sh stop"
+        return 1
+    fi
+
     echo "配置:"
     echo "  监听地址: $server_host:$server_port"
     echo "  模式: 单服务（托管前端静态文件）"
@@ -1130,26 +1081,36 @@ start_server() {
     #   export AUDIOMOS_CORS_ORIGINS="https://your-domain.com"
     export AUDIOMOS_HOST="${AUDIOMOS_HOST:-$server_host}"
     export AUDIOMOS_PORT="${AUDIOMOS_PORT:-$server_port}"
-    if $server_https; then
-        export AUDIOMOS_HTTPS=1
-    fi
-    # JWT密钥: 如未设置,从config.yaml读取; 再没有则使用安全随机生成(每次启动不同,踢下线已登录用户)
+    # 2026-12-21 内存沉积修复：128核机器上 glibc 为多线程各建 64MB malloc arena，
+    # 任务/模型加载卸载循环后不归还 OS，三个多月沉积至 9.8GB。
+    # 限制 arena 数并收敛 OpenMP 线程（各库默认按物理核数开线程池）。
+    export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+    # JWT密钥: 如未设置,依次尝试 .env.secret(脚本头部已加载)、config.yaml；
+    # 若仍是占位符哨兵则不导出，交由后端启动校验拒绝启动并提示配置真实密钥。
+    # 注意：config.yaml 中的 secret_key 已固定为哨兵值（2026-11-21 安全评审修复），
+    # 真实密钥只应存在于 .env.secret 或环境变量中。
     if [ -z "$AUDIOMOS_SECRET_KEY" ]; then
         _cfg_key=$(read_yaml_value "$CONFIG_FILE" "secret_key" "")
-        if [ -n "$_cfg_key" ] && [ "$_cfg_key" != "your-secret-key-change-this-in-production" ]; then
+        if [ -n "$_cfg_key" ] && [ "$_cfg_key" != "__CHANGE_ME_IN_PRODUCTION__" ] && ! [[ "$_cfg_key" == __CHANGE_ME* ]]; then
             export AUDIOMOS_SECRET_KEY="$_cfg_key"
         fi
     fi
-    # 管理员密码: 如未设置,从config.yaml读取
+    if [ -z "$AUDIOMOS_SECRET_KEY" ]; then
+        echo "❌ JWT 签名密钥未配置：请在项目根目录 .env.secret 中设置 AUDIOMOS_SECRET_KEY，"
+        echo "   或 export AUDIOMOS_SECRET_KEY=\"\$(openssl rand -hex 32)\""
+        return 1
+    fi
+    # 管理员密码: 如未设置,从config.yaml读取（仅在 CAS 关闭降级登录时需要）
     if [ -z "$AUDIOMOS_ADMIN_PASSWORD" ]; then
         _cfg_pwd=$(read_yaml_value "$CONFIG_FILE" "admin_password" "")
-        if [ -n "$_cfg_pwd" ] && [ "$_cfg_pwd" != "tp123456" ]; then
+        if [ -n "$_cfg_pwd" ]; then
             export AUDIOMOS_ADMIN_PASSWORD="$_cfg_pwd"
         fi
     fi
-    # CORS来源: 如未设置且非生产默认,保持通配
-    if [ -z "$AUDIOMOS_CORS_ORIGINS" ] && [ "$AUDIOMOS_CORS_ORIGINS_AUTO" != "1" ]; then
-        :  # 保持未设置,代码默认为"*"
+    # CORS来源: 仅在显式设置时透传给后端；未设置时由后端按默认策略处理
+    if [ -n "$AUDIOMOS_CORS_ORIGINS" ]; then
+        export AUDIOMOS_CORS_ORIGINS
     fi
 
     cd "$SCRIPT_DIR/backend"
@@ -1168,52 +1129,18 @@ from app.core.logging_config import logger
 
 host = os.environ.get('AUDIOMOS_HOST', '0.0.0.0')
 port = int(os.environ.get('AUDIOMOS_PORT', '8002'))
-enable_https = os.environ.get('AUDIOMOS_HTTPS', '1').strip() in ('1', 'true', 'yes')
-
-
-def _generate_selfsigned_cert():
-    """生成开发用自签名 SSL 证书"""
-    cert_dir = os.path.join(_script_dir, 'backend', '.ssl')
-    cert_file = os.path.join(cert_dir, 'dev.crt')
-    key_file = os.path.join(cert_dir, 'dev.key')
-
-    if os.path.isfile(cert_file) and os.path.isfile(key_file):
-        return cert_file, key_file
-
-    os.makedirs(cert_dir, exist_ok=True)
-    logger.info('生成开发用自签名 SSL 证书...')
-    import subprocess
-    subprocess.run([
-        'openssl', 'req', '-x509', '-newkey', 'rsa:2048',
-        '-keyout', key_file, '-out', cert_file,
-        '-days', '365', '-nodes',
-        '-subj', '/CN=localhost/O=AudioMos-Dev',
-    ], check=True, capture_output=True)
-    logger.info(f'SSL 证书已生成: {cert_dir}')
-    return cert_file, key_file
-
 
 logger.info('=' * 60)
 logger.info('AudioMOS 服务启动')
 logger.info('=' * 60)
-
-ssl_kwargs = {}
-if enable_https:
-    cert_file, key_file = _generate_selfsigned_cert()
-    ssl_kwargs['ssl_certfile'] = cert_file
-    ssl_kwargs['ssl_keyfile'] = key_file
-    logger.info(f'监听地址: https://{host}:{port}')
-else:
-    logger.info(f'监听地址: http://{host}:{port}')
+logger.info(f'监听地址: {host}:{port}')
 
 uvicorn.run(
     'app.main:app',
     host=host,
     port=port,
     reload=False,
-    access_log=True,
-    ws_ping_interval=0,  # 禁用 WebSocket keepalive ping（音频数据流即心跳）
-    **ssl_kwargs,
+    access_log=True
 )
 PYEOF
     
@@ -1228,7 +1155,7 @@ PYEOF
     echo ""
     echo "等待服务就绪..."
     local check_count=0
-    local max_wait=30
+    local max_wait=60
     
     while [ $check_count -lt $max_wait ]; do
         if ! ps -p "$SERVER_PID" > /dev/null 2>&1; then
@@ -1243,27 +1170,19 @@ PYEOF
         if [ "$check_host" = "0.0.0.0" ]; then
             check_host="127.0.0.1"
         fi
-
-        # 根据是否启用 HTTPS 选择协议
-        local proto="http"
-        local curl_opts="-s"
-        if $server_https; then
-            proto="https"
-            curl_opts="-sk"  # -k 允许自签名证书
-        fi
-
-        if curl $curl_opts "$proto://$check_host:$server_port/health" > /dev/null 2>&1; then
+        
+        if curl -s "http://$check_host:$server_port/health" > /dev/null 2>&1; then
             echo ""
             echo "================================"
             echo "  ✅ AudioMOS 启动成功!"
             echo "================================"
             echo ""
-            echo "🌐 访问地址: $proto://$server_host:$server_port"
-            echo "📚 API文档:  $proto://$server_host:$server_port/docs"
+            echo "🌐 访问地址: http://$server_host:$server_port"
+            echo "📚 API文档:  http://$server_host:$server_port/docs"
             echo ""
-            echo "默认登录账号:"
-            echo "  用户名: admin"
-            echo "  密码:   tp123456"
+            echo "登录方式:"
+            echo "  CAS 已启用 → 请使用 TP-LINK 内网账号登录"
+            echo "  CAS 已关闭 → 使用本地管理员账号（密码见 AUDIOMOS_ADMIN_PASSWORD 配置）"
             echo ""
             return 0
         fi
@@ -1358,8 +1277,9 @@ restart_services() {
     echo ""
     stop_services
     stop_server
+    stop_audiocpp
     sleep 2
-    start_services
+    start_server "$@"
 }
 
 # 创建日志目录
@@ -1374,6 +1294,7 @@ case "${1:-start}" in
     stop)
         stop_services
         stop_server
+        stop_audiocpp
         # 最后手段：直接清理占用配置端口的进程（仅 LISTEN 状态）
         _port="${AUDIOMOS_PORT:-$(read_yaml_value "$CONFIG_FILE" "port" "8002")}"
         _port_pids=$(lsof -ti :"$_port" -sTCP:LISTEN 2>/dev/null)
@@ -1401,12 +1322,14 @@ case "${1:-start}" in
     restart)
         stop_services
         stop_server
+        stop_audiocpp
         sleep 2
         shift
         start_server "$@"
         ;;
     status)
         show_status
+        audiocpp_status
         # 检查服务状态
         if [ -f "$SCRIPT_DIR/.server.pid" ]; then
             _pid=$(cat "$SCRIPT_DIR/.server.pid")

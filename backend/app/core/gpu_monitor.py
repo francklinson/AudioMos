@@ -1,7 +1,12 @@
 """
 GPU显存监控守护线程
 长期运行防护,防止显存泄漏
+
+显存统计口径：本进程在指定 GPU 上的占用（NVML 按进程查询，
+必要时回退 torch.cuda.memory_allocated），不再看整卡总显存——
+同机其他服务的显存增长与本服务无关，不应触发本服务的清理告警。
 """
+import os
 import time
 import threading
 import logging
@@ -38,6 +43,8 @@ class GPUMemoryMonitor:
         self._thread = None
         self._history: List[Dict[str, Any]] = []  # 显存历史记录
         self._cuda_available = False
+        self._pid = os.getpid()
+        self._nvml_note_logged = False  # 是否已记录过 NVML 回退日志
         
         # 检查CUDA可用性
         try:
@@ -74,16 +81,62 @@ class GPUMemoryMonitor:
             self._thread.join(timeout=5.0)
         logger.info("[GPU监控] 监控线程已停止")
         
+    def _get_process_memory_mb(self) -> Optional[float]:
+        """获取本进程在指定 GPU 上的显存占用(MB)。
+
+        优先走 NVML 按进程查询（不触碰 CUDA 上下文、只统计本进程）；
+        NVML 不可用时回退 torch.cuda.memory_allocated（仅统计 torch
+        已分配部分，不含 CUDA context 和其他运行时，偏保守但不会
+        把别人的显存算进来）。查询失败返回 None，调用方跳过本轮判断。
+        """
+        try:
+            from app.core.nvml_utils import get_nvml_helper
+            nvml = get_nvml_helper()
+            if nvml.available:
+                used_bytes = nvml.get_process_used_memory_bytes(self.gpu_id, self._pid)
+                if used_bytes is not None:
+                    return used_bytes / 1024**2
+        except Exception as e:
+            if not self._nvml_note_logged:
+                logger.warning(f"[GPU监控] NVML 进程显存查询失败,回退torch统计: {e}")
+                self._nvml_note_logged = True
+        # 回退：torch 已分配显存（本进程口径）
+        try:
+            import torch
+            return torch.cuda.memory_allocated(self.gpu_id) / 1024**2
+        except Exception:
+            return None
+
+    def _get_total_memory_mb(self) -> Optional[float]:
+        """获取指定 GPU 总显存(MB)，优先 NVML，失败返回 None。"""
+        try:
+            from app.core.nvml_utils import get_nvml_helper
+            nvml = get_nvml_helper()
+            if nvml.available:
+                total_bytes = nvml.get_total_memory_bytes(self.gpu_id)
+                if total_bytes is not None:
+                    return total_bytes / 1024**2
+        except Exception:
+            pass
+        return None
+
     def _monitor_loop(self):
         """监控循环(后台线程)"""
         import torch
         
         while self._running:
             try:
-                # 获取指定GPU的显存状态
-                allocated_mb = torch.cuda.memory_allocated(self.gpu_id) / 1024**2
-                reserved_mb = torch.cuda.memory_reserved(self.gpu_id) / 1024**2
-                total_mb = torch.cuda.get_device_properties(self.gpu_id).total_memory / 1024**2
+                # 本进程在指定GPU上的显存占用（NVML按进程统计，回退torch）
+                allocated_mb = self._get_process_memory_mb()
+                if allocated_mb is None:
+                    # 查询失败（如GPU刚被卸载），跳过本轮，不写入历史
+                    time.sleep(self.check_interval)
+                    continue
+
+                reserved_mb = allocated_mb  # 口径统一为本进程占用，不再单独读reserved
+                total_mb = self._get_total_memory_mb()
+                if total_mb is None:
+                    total_mb = 24_000  # NVML失败时的兜底估计，仅用于利用率展示
                 
                 # 记录历史
                 self._history.append({
@@ -114,8 +167,11 @@ class GPUMemoryMonitor:
                         except Exception as e:
                             logger.error(f"[GPU监控] 清理回调执行失败: {e}")
                     
-                    # 强制清理缓存池
-                    torch.cuda.empty_cache(self.gpu_id)
+                    # 强制清理缓存池（empty_cache 的 device 参数仅在 PyTorch 2.4+ 支持，旧版本降级为不传 device）
+                    try:
+                        torch.cuda.empty_cache(self.gpu_id)
+                    except TypeError:
+                        torch.cuda.empty_cache()
                     logger.critical(f"[GPU监控] 已强制清理GPU {self.gpu_id} 缓存池碎片")
                     
                     # 再次检查
@@ -141,17 +197,19 @@ class GPUMemoryMonitor:
                 if len(self._history) >= 10:
                     recent = self._history[-10:]
                     time_span = recent[-1]["timestamp"] - recent[0]["timestamp"]
+                    if time_span <= 0:
+                        time_span = self.check_interval * 9
                     growth_rate = (
-                        (recent[-1]["allocated_mb"] - recent[0]["allocated_mb"]) 
+                        (recent[-1]["allocated_mb"] - recent[0]["allocated_mb"])
                         / time_span * 60  # MB/min
                     )
-                    
+
                     if growth_rate > 100:  # 每分钟增长>100MB
                         logger.warning(
-                            f"[GPU监控] 检测到显存持续增长: {growth_rate:.1f}MB/min"
+                            f"[GPU监控] 检测到本进程显存持续增长: {growth_rate:.1f}MB/min"
                         )
                         logger.warning("[GPU监控] 可能存在显存泄漏,建议重启服务")
-                        
+
                         # 触发预防性清理
                         if self.cleanup_callback:
                             logger.warning("[GPU监控] 执行预防性清理...")
@@ -235,25 +293,45 @@ class GPUMemoryMonitor:
 def emergency_gpu_cleanup():
     """紧急显存清理(当严重超限时执行)"""
     import torch
-    
+
+    # 清理前先看本进程实际占用（NVML口径），若本来就没占多少则跳过，
+    # 避免误触发时空转刷日志
+    import os
+    used_before_mb = None
+    try:
+        from app.core.nvml_utils import get_nvml_helper
+        nvml = get_nvml_helper()
+        if nvml.available:
+            # 不知道当前模型在哪张卡，取所有卡上本进程占用之和
+            total = 0
+            for gid in range(nvml.device_count):
+                v = nvml.get_process_used_memory_bytes(gid, os.getpid())
+                if v:
+                    total += v
+            used_before_mb = total / 1024**2
+    except Exception:
+        pass
+
+    if used_before_mb is not None and used_before_mb < 512:
+        logger.info(
+            f"[GPU紧急清理] 本进程显存占用仅 {used_before_mb:.1f}MB，无需清理"
+            "（历史误报多为其他进程占用，监控已改为按进程统计）"
+        )
+        return
+
     logger.critical("[GPU紧急清理] 开始清理...")
-    
+
     # 1. 清理缓存池碎片
     torch.cuda.empty_cache()
-    
+
     # 2. 同步GPU操作(确保所有操作完成)
     torch.cuda.synchronize()
-    
+
     # 3. 再次清理
     torch.cuda.empty_cache()
-    
+
     allocated_mb = torch.cuda.memory_allocated() / 1024**2
     logger.critical(f"[GPU紧急清理] 清理完成 - 当前显存: {allocated_mb:.1f}MB")
-    
-    # 4. 建议: 如果显存仍然紧张,可以考虑清理长期未用的模型实例
-    # TODO: 实现LRU清理逻辑(需要RestorationRegistry配合)
-    # from app.api.restoration import _restorer_instances
-    # 根据使用频率清理模型...
 
 
 # ── 全局实例 ──

@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>主观听音测试平台 · 使用手册</title>
+<link rel="stylesheet" href="/vendor/css/bootstrap-icons.min.css">
+<style>
+  :root {
+    --primary: #667eea;
+    --primary-dark: #5a6fd6;
+    --secondary: #764ba2;
+    --success: #52c41a;
+    --info: #1890ff;
+    --warning: #faad14;
+    --danger: #ff4d4f;
+    --bg: #f0f2f5;
+    --card: #ffffff;
+    --text: #2c2c3a;
+    --text-muted: #8a8a9a;
+    --border: #e6e8f0;
+    --radius: 14px;
+    --shadow: 0 2px 12px rgba(0,0,0,.06);
+    --shadow-hover: 0 10px 34px rgba(102,126,234,.16);
+    --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: var(--font);
+    background: linear-gradient(135deg, #f0f2f5 0%, #e8ecf8 35%, #f5f0fa 65%, #f0f2f5 100%);
+    background-attachment: fixed;
+    margin: 0; color: var(--text); line-height: 1.75; font-size: 15px;
+  }
+  .layout { max-width: 1200px; margin: 0 auto; padding: 28px 24px 80px; display: grid; grid-template-columns: 230px 1fr; gap: 32px; }
+  .toc {
+    position: sticky; top: 84px; align-self: start;
+    background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow);
+    padding: 18px 16px; max-height: calc(100vh - 110px); overflow-y: auto;
+  }
+  .toc h4 { font-size: .8rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px; margin: 0 0 12px; }
+  .toc a {
+    display: block; padding: 7px 12px; border-radius: 8px; text-decoration: none;
+    color: var(--text-muted); font-size: .86rem; transition: all .18s; border-left: 3px solid transparent;
+  }
+  .toc a:hover { color: var(--primary); background: rgba(102,126,234,.07); }
+  .toc a.active { color: var(--primary); background: rgba(102,126,234,.1); border-left-color: var(--primary); font-weight: 600; }
+
+  .content { min-width: 0; }
+  .content section { margin-bottom: 48px; scroll-margin-top: 84px; }
+  .content h2 {
+    font-size: 1.45rem; margin: 0 0 18px; padding-bottom: 12px;
+    border-bottom: 2px solid var(--border); display: flex; align-items: center; gap: .5rem;
+  }
+  .content h2 i { color: var(--primary); }
+  .content h3 { font-size: 1.1rem; margin: 28px 0 12px; color: var(--secondary); }
+  .content h4 { font-size: .98rem; margin: 18px 0 8px; color: var(--text); }
+  .content p { margin: 0 0 12px; }
+  .content ul, .content ol { padding-left: 1.4em; margin: 0 0 14px; }
+  .content li { margin-bottom: 6px; }
+  .content a { color: var(--primary); }
+  .content strong { color: var(--text); }
+
+  .card-box {
+    background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow);
+    padding: 24px 28px; margin-bottom: 20px; transition: box-shadow .25s;
+  }
+  .card-box:hover { box-shadow: var(--shadow-hover); }
+  .lead-box {
+    background: linear-gradient(135deg, rgba(102,126,234,.08), rgba(118,75,162,.08));
+    border: 1px solid rgba(102,126,234,.18); border-radius: var(--radius);
+    padding: 20px 24px; margin-bottom: 28px;
+  }
+  .lead-box p { margin: 0; color: var(--text-muted); font-size: .92rem; }
+
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: .9rem; background: var(--card); border-radius: 10px; overflow: hidden; box-shadow: var(--shadow); }
+  th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { background: linear-gradient(135deg, rgba(102,126,234,.1), rgba(118,75,162,.08)); color: var(--secondary); font-weight: 600; font-size: .85rem; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: rgba(102,126,234,.03); }
+  td code { font-size: .85em; }
+
+  code { background: rgba(102,126,234,.1); color: var(--primary-dark); padding: 2px 7px; border-radius: 5px; font-size: .88em; font-family: 'SF Mono','Fira Code',monospace; }
+  .badge-tag { display: inline-block; background: var(--bg); color: var(--text-muted); border: 1px solid var(--border); padding: 2px 9px; border-radius: 12px; font-size: .78rem; margin: 0 3px; }
+
+  .alert-box { border-radius: 10px; padding: 14px 18px; margin: 16px 0; font-size: .9rem; display: flex; gap: 10px; }
+  .alert-box i { font-size: 1.1rem; margin-top: 2px; }
+  .alert-info { background: rgba(24,144,255,.09); border-left: 4px solid var(--info); color: #0c5fa8; }
+  .alert-warn { background: rgba(250,173,20,.1); border-left: 4px solid var(--warning); color: #9a6b00; }
+  .alert-danger { background: rgba(255,77,79,.08); border-left: 4px solid var(--danger); color: #b3261e; }
+  .alert-success { background: rgba(82,196,26,.09); border-left: 4px solid var(--success); color: #2f7d10; }
+
+  .type-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; margin: 18px 0; }
+  .type-card {
+    background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); padding: 18px;
+    border-top: 4px solid var(--primary); transition: all .25s;
+  }
+  .type-card:hover { transform: translateY(-3px); box-shadow: var(--shadow-hover); }
+  .type-card .type-name { font-weight: 600; font-size: 1rem; margin-bottom: 4px; display: flex; align-items: center; gap: .4rem; }
+  .type-card .type-name i { color: var(--primary); }
+  .type-card .type-code { font-size: .76rem; color: var(--text-muted); margin-bottom: 10px; }
+  .type-card .type-task { font-size: .86rem; color: var(--text); }
+
+  .steps { counter-reset: step; margin: 16px 0; }
+  .step { position: relative; padding: 14px 18px 14px 56px; background: var(--card); border-radius: 10px; box-shadow: var(--shadow); margin-bottom: 10px; }
+  .step::before {
+    counter-increment: step; content: counter(step);
+    position: absolute; left: 16px; top: 50%; transform: translateY(-50%);
+    width: 28px; height: 28px; border-radius: 50%;
+    background: linear-gradient(135deg, var(--primary), var(--secondary)); color: #fff;
+    display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: .85rem;
+  }
+  .step h4 { margin: 0 0 4px; font-size: .95rem; }
+  .step p { margin: 0; font-size: .88rem; color: var(--text-muted); }
+
+  .img-real { width: 100%; border-radius: var(--radius); box-shadow: var(--shadow); margin: 18px 0; border: 1px solid var(--border); cursor: zoom-in; transition: transform .2s; }
+  .img-real:hover { box-shadow: var(--shadow-hover); }
+  /* 图片放大遮罩 */
+  .img-overlay { display: none; position: fixed; inset: 0; z-index: 9999; background: rgba(0,0,0,.75); align-items: center; justify-content: center; cursor: zoom-out; }
+  .img-overlay.active { display: flex; }
+  .img-overlay img { max-width: 95vw; max-height: 95vh; border-radius: 8px; box-shadow: 0 8px 40px rgba(0,0,0,.4); }
+
+  .role-ref { background: rgba(24,144,255,.12); color: #0c5fa8; }
+  .role-cond { background: rgba(82,196,26,.12); color: #2f7d10; }
+
+  .faq-item { background: var(--card); border-radius: 10px; box-shadow: var(--shadow); padding: 14px 18px; margin-bottom: 10px; }
+  .faq-item .q { font-weight: 600; color: var(--secondary); margin-bottom: 4px; font-size: .92rem; }
+  .faq-item .q::before { content: "Q  "; color: var(--primary); }
+  .faq-item .a { font-size: .88rem; color: var(--text-muted); }
+  .faq-item .a::before { content: "A  "; color: var(--success); font-weight: 700; }
+
+  footer { text-align: center; color: var(--text-muted); font-size: .82rem; padding: 30px 0 10px; border-top: 1px solid var(--border); margin-top: 40px; }
+
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: 1fr; }
+    .toc { position: static; max-height: none; margin-bottom: 24px; }
+  }
+</style>
+</head>
+<body>
+
+<div class="layout">
+  <nav class="toc" id="toc">
+    <h4><i class="bi bi-list-ul"></i> 目录</h4>
+    <a href="#sec1">1. 平台简介与测试类型</a>
+    <a href="#sec2">2. 登录与权限</a>
+    <a href="#sec3">3. 创建与配置实验</a>
+    <a href="#sec4">4. 激活、关闭与删除</a>
+    <a href="#sec5">5. 听音人参与打分</a>
+    <a href="#sec6">6. 各类型作答界面</a>
+    <a href="#sec7">7. 断点续传与回改</a>
+    <a href="#sec8">8. 结果分析与导出</a>
+    <a href="#sec9">9. 注意事项与常见问题</a>
+  </nav>
+
+  <div class="content">
+
+    <div class="lead-box">
+      <p><i class="bi bi-info-circle"></i> &nbsp;本手册适用于实验组织者（管理员/实验者）与听音人。平台位于 voice_mos 服务「主观测评」标签页。手册内截图均为实际界面截取，点击图片可查看大图。</p>
+    </div>
+
+    <section id="sec1">
+      <h2><i class="bi bi-grid-1x2"></i>1. 平台简介与测试类型</h2>
+      <p>主观听音测试平台用于组织人对音频质量/偏好的主观评测。平台采用<strong>「试次（trial）驱动」</strong>模型：实验者上传一批音频样本并设定规则后，服务端自动把样本编排成一屏一屏的试次序列；听音人逐屏播放、作答，进度实时落盘，刷新或中途退出后可从上次位置继续。</p>
+
+      <p>平台支持 <strong>5 类主观测试</strong>，按用途区分：</p>
+      <div class="type-grid">
+        <div class="type-card">
+          <div class="type-name"><i class="bi bi-star-half"></i>MOS 五分制</div>
+          <div class="type-code">type: mos</div>
+          <div class="type-task">绝对质量评分（无参考）。听一段样本，给 1~5 分。</div>
+        </div>
+        <div class="type-card">
+          <div class="type-name"><i class="bi bi-stars"></i>带参考 MOS</div>
+          <div class="type-code">type: mos_ref</div>
+          <div class="type-task">有参考对照的质量评分。先听参考再听样本，给 1~5 分。</div>
+        </div>
+        <div class="type-card">
+          <div class="type-name"><i class="bi bi-sliders"></i>MUSHRA 比较</div>
+          <div class="type-code">type: mushra</div>
+          <div class="type-task">多条件同屏相对比较（含隐藏参考校验）。逐个条件打 0~100 分。</div>
+        </div>
+        <div class="type-card">
+          <div class="type-name"><i class="bi bi-trophy"></i>偏好比较</div>
+          <div class="type-code">type: abx</div>
+          <div class="type-task">两两偏好选择。听 A 与 B，选择更喜欢哪个。</div>
+        </div>
+        <div class="type-card">
+          <div class="type-name"><i class="bi bi-exclamation-triangle"></i>异常检测</div>
+          <div class="type-code">type: detection</div>
+          <div class="type-task">感知阈值/异常检出（如丢包感知）。听一段，判断有/无异常。</div>
+        </div>
+      </div>
+
+      <img class="img-real" src="/images/guide/05_subjective_mgmt.png?v=20260826b" alt="主观测评标签页总体布局：实验管理 / 听音打分子导航与实验列表">
+    </section>
+
+    <section id="sec2">
+      <h2><i class="bi bi-shield-lock"></i>2. 登录与权限</h2>
+      <p>平台部署于内网，所有操作均需登录内网 CAS 账号（<code>tplogin.tp-link.com.cn</code>）。</p>
+
+      <h3>2.1 角色与权限</h3>
+      <ul>
+        <li><strong>管理员</strong>：邮箱白名单内的账号，可操作任意实验（创建、编辑、激活、关闭、删除、查看结果、导出报表）。</li>
+        <li><strong>普通用户（实验者）</strong>：可创建实验，但只能操作<strong>自己创建</strong>的实验。</li>
+        <li><strong>听音人</strong>：任意内网账号登录后即可参与「进行中」的实验；听音人身份由登录用户名标识，无需额外注册。</li>
+      </ul>
+
+      <h3>2.2 听音鉴权说明</h3>
+      <div class="alert-box alert-info">
+        <i class="bi bi-info-circle-fill"></i>
+        <div>听音作答<strong>强制内网账号登录</strong>，不再使用实验链接里的 token 作为听音凭证。系统按登录账号记录听音人，并留存原始 IP 备查。会话归属校验：他人无法用您的会话 ID 越权读写您的作答。</div>
+      </div>
+
+      <img class="img-real" src="/images/guide/05_subjective_mgmt.png?v=20260826b" alt="登录后用户信息栏与主观测评入口">
+    </section>
+
+    <section id="sec3">
+      <h2><i class="bi bi-plus-square"></i>3. 创建与配置实验</h2>
+
+      <h3>3.1 入口</h3>
+      <p>进入 <strong>「主观测评」→「实验管理」</strong>，点击 <strong>「新建实验」</strong> 按钮，弹出实验配置弹窗。</p>
+      <img class="img-real" src="/images/guide/05_subjective_mgmt.png?v=20260826b" alt="实验管理视图：新建实验按钮与实验列表">
+
+      <h3>3.2 基本信息与类型选择</h3>
+      <ul>
+        <li><strong>实验名称</strong>：便于识别的标题（如「① 丢包感知-2ms包-补0(均匀)」）。</li>
+        <li><strong>测试类型</strong>：从下拉选择上述 5 类之一，选中后下方自动出现该类型专属配置区。</li>
+      </ul>
+      <img class="img-real" src="/images/guide/14_new_exp_basic.png?v=20260826b" alt="新建实验弹窗：名称 + 类型下拉 + 类型配置区">
+
+      <h3>3.3 各类型的配置项</h3>
+
+      <h4>MOS（mos）</h4>
+      <ul>
+        <li><strong>评分档位</strong>：<code>5 档</code> 整数 1–5（ITU-T P.800 标准，差/较差/一般/较好/优）；<code>9 档</code> 半档 1.0–5.0，区分度更高，适合内部精细对比。</li>
+        <li><strong>随机化呈现顺序</strong>：勾选后每个听音人看到的样本顺序随机打乱（默认开）。</li>
+      </ul>
+      <img class="img-real" src="/images/guide/15_1_config_mos.png?v=20260826b" alt="MOS 配置区：评分档位 + 随机化选项">
+
+      <h4>带参考 MOS（mos_ref）</h4>
+      <ul>
+        <li>评分档位（同 MOS）；随机化呈现顺序。</li>
+        <li><strong>显示音频特征对比面板</strong>：默认展开。激活实验时后台预计算每个样本相对参考的客观特征（差异区段 / mel 频谱 / F0 / 频谱质心），评测时读盘秒回，仅作辅助参考、不影响打分。</li>
+        <li><strong>对齐特征后端</strong>：<code>MFCC</code>（经典特征，轻量秒出，默认）/ <code>wav2vec2 SSL</code>（深层表征，首次加载较慢）。</li>
+      </ul>
+      <div class="alert-box alert-warn"><i class="bi bi-exclamation-triangle-fill"></i><div>需至少 1 个<strong>参考</strong>角色音频 + 1 个<strong>条件</strong>角色音频。</div></div>
+      <img class="img-real" src="/images/guide/15_2_config_mos_ref.png?v=20260826b" alt="带参考 MOS 配置区：特征对比面板 + 对齐特征后端选择">
+
+      <h4>MUSHRA 比较（mushra）</h4>
+      <ul>
+        <li><strong>每屏条件数</strong>：条件按顺序每 N 个切一屏，参考音频每屏复用；填 0 则全部条件一屏。</li>
+        <li><strong>随机化条件顺序</strong>；<strong>显示条件名</strong>（非盲测，仅训练用，正式实验建议关闭）；<strong>显示波形</strong>。</li>
+      </ul>
+      <div class="alert-box alert-warn"><i class="bi bi-exclamation-triangle-fill"></i><div>需至少 1 个<strong>参考</strong>角色 + 1 个<strong>条件</strong>角色。激活时会<strong>自动插入隐藏参考</strong>（参考音频副本），听音人应给它打接近满分，用于校验可靠性。</div></div>
+      <img class="img-real" src="/images/guide/15_3_config_mushra.png?v=20260826b" alt="MUSHRA 配置区：每屏条件数 + 随机化/条件名/波形选项">
+
+      <h4>偏好比较（abx）</h4>
+      <ul>
+        <li><strong>允许「无法判断」</strong>：听音人无法分辨/无偏好时可弃权，不强制二选一。</li>
+        <li><strong>配对策略</strong>（未分组音频池）：<code>平衡正则</code>（推荐，每样本比较 r 次，试次 = N·r/2，均衡且避免疲劳）/ <code>全量两两</code>（遍历所有组合 C(N,2)，样本少时信息无损）。</li>
+        <li><strong>每样本比较次数 r</strong>：仅平衡正则生效；N ≤ r+1 时自动退化为全量。</li>
+        <li><strong>随机化试次顺序与 A/B 位置</strong>：默认开，避免位置偏好污染。</li>
+        <li><strong>配对方式</strong>：可在编辑器中「新建指定配对」逐对选择 A/B（允许同一音频出现在多对中）；未指定的音频回到未分组池按策略自动配对。</li>
+      </ul>
+      <div class="alert-box alert-warn"><i class="bi bi-exclamation-triangle-fill"></i><div>需至少 2 个<strong>条件</strong>角色音频；每个音频都必须能参与至少一个配对，否则激活时报错。</div></div>
+      <img class="img-real" src="/images/guide/15_4_config_abx.png?v=20260826b" alt="ABX 配置区：配对策略 + 比较次数 + 配对编辑器">
+
+      <h4>异常检测（detection）</h4>
+      <ul>
+        <li><strong>允许「无法判断」</strong>；<strong>随机化试次呈现顺序</strong>。</li>
+      </ul>
+      <div class="alert-box alert-warn"><i class="bi bi-exclamation-triangle-fill"></i><div>建议：把每个音频的<strong>分组(group)</strong>设为自变量数值（如丢包率 0、0.5、1、3、5），并<strong>务必包含 0% 干净音频</strong>以测虚警率。结果汇总为检出率曲线与 d' 信号检测论阈值。</div></div>
+      <img class="img-real" src="/images/guide/15_5_config_detection.png?v=20260826b" alt="异常检测配置区：无法判断选项 + 随机化选项">
+
+      <h3>3.4 上传音频与角色 / 分组设定</h3>
+      <p>在刺激编辑区：</p>
+      <div class="steps">
+        <div class="step"><h4>上传音频</h4><p>支持 wav / mp3 / flac / ogg / m4a。上传后默认角色为「条件（condition）」。</p></div>
+        <div class="step"><h4>设定标签</h4><p>每个音频可填一个易读标签（默认取文件名）。</p></div>
+        <div class="step"><h4>设定角色</h4><p><span class="badge-tag role-ref">reference 参考</span> MUSHRA / mos_ref 需要；<span class="badge-tag role-cond">condition 条件</span> 被评样本。</p></div>
+        <div class="step"><h4>设定分组（group）</h4><p>MUSHRA 无 per_screen 时按 group 分组每组一屏；detection 把 group 设为自变量数值；ABX 新格式改用「指定配对」，group 不再需要。</p></div>
+      </div>
+      <img class="img-real" src="/images/guide/16_stimulus_editor.png?v=20260826b" alt="刺激编辑器：上传区 + 音频行（标签/角色/分组）">
+      <img class="img-real" src="/images/guide/17_abx_pair_editor.png?v=20260826b" alt="ABX 指定配对编辑器：配对列表 + A/B 下拉选择">
+
+      <h3>3.5 保存</h3>
+      <p>填写完毕点「保存」，实验以<strong>草稿（draft）</strong>态创建。草稿态可反复编辑、增删音频、改配置；<strong>激活后不可再改 stimuli/config</strong>（只能重命名）。</p>
+    </section>
+
+    <section id="sec4">
+      <h2><i class="bi bi-toggles2"></i>4. 激活、关闭与删除</h2>
+      <p>实验有三种状态：</p>
+      <table>
+        <tr><th>状态</th><th>徽标</th><th>含义</th></tr>
+        <tr><td>草稿 draft</td><td><span class="badge-tag">灰色</span></td><td>可编辑，听音人看不到</td></tr>
+        <tr><td>进行中 active</td><td><span class="badge-tag" style="color:#2f7d10;border-color:#52c41a">绿色</span></td><td>听音人可作答</td></tr>
+        <tr><td>已关闭 closed</td><td><span class="badge-tag" style="color:#9a6b00;border-color:#faad14">黄色</span></td><td>不再接受新作答，已有数据保留</td></tr>
+      </table>
+
+      <h3>4.1 激活</h3>
+      <p>草稿态点 <strong>「激活」</strong>：</p>
+      <ul>
+        <li>系统先校验 stimuli 能否编排出至少一个试次，配置不合法会给出明确指引（如「MUSHRA 需每组含参考+条件」「ABX 以下音频无法配对」）。</li>
+        <li>MUSHRA 自动加入隐藏参考。</li>
+        <li>mos_ref 触发后台音频特征预计算（列表卡片显示「特征计算 x/y」进度，可刷新查看）。</li>
+        <li>激活后生成听音访问入口；听音人在「听音打分」视图即可看到该实验。</li>
+      </ul>
+      <img class="img-real" src="/images/guide/05_subjective_mgmt.png?v=20260826b" alt="实验卡片状态徽标：草稿/进行中/已关闭 + 操作按钮">
+
+      <h3>4.2 关闭与重新激活</h3>
+      <ul>
+        <li>点 <strong>「关闭」</strong> 停止接收新作答，已有数据仍可查看与导出。</li>
+        <li>关闭后可再次「激活」重新开放（会生成新访问入口，旧链接失效）。</li>
+      </ul>
+
+      <h3>4.3 重命名与删除</h3>
+      <ul>
+        <li><strong>重命名</strong>：任意状态均可，只改名称，不影响数据。</li>
+      </ul>
+      <div class="alert-box alert-danger"><i class="bi bi-trash-fill"></i><div><strong>删除</strong>：必须使用<strong>完整 UUID</strong>。截短 ID 会静默返回 200 但<strong>不删文件</strong>。删除后请用 <code>ls</code> 复核文件确实移除。删除不可恢复，请先导出报表留档。</div></div>
+      <img class="img-real" src="/images/guide/05_subjective_mgmt.png?v=20260826b" alt="实验卡片操作按钮组：激活/关闭/编辑/重命名/结果/删除">
+    </section>
+
+    <section id="sec5">
+      <h2><i class="bi bi-headphones"></i>5. 听音人参与听音打分</h2>
+
+      <h3>5.1 进入听音</h3>
+      <div class="steps">
+        <div class="step"><h4>切换子视图</h4><p>登录内网账号后，切换到 <strong>「主观测评」→「听音打分」</strong> 子视图。</p></div>
+        <div class="step"><h4>选择实验</h4><p>列表展示所有「进行中」的实验（名称、类型、样本数、创建时间）。</p></div>
+        <div class="step"><h4>进入听音</h4><p>点击某实验卡片右侧 <strong>「进入听音」</strong>。</p></div>
+      </div>
+      <img class="img-real" src="/images/guide/08_listen_experiment_list.png?v=20260826b" alt="听音打分视图：可参与实验列表卡片">
+
+      <h3>5.2 开始 / 恢复会话</h3>
+      <ul>
+        <li>进入实验时，系统<strong>优先恢复您在该实验下未完成的会话</strong>（断点续传）；若无则新建会话。</li>
+        <li>已完成的会话可<strong>重新打开回改</strong>（从第一屏开始复查、修改打分）。</li>
+        <li>会话与登录账号绑定，他人无法进入您的会话。</li>
+      </ul>
+
+      <h3>5.3 通用作答流程</h3>
+      <p>所有类型遵循<strong>「先播后评」</strong>约束：</p>
+      <div class="steps">
+        <div class="step"><h4>播放</h4><p>每屏有播放器（wavesurfer 波形 + 播放/循环按钮）。未播放完样本前，作答按钮与「下一屏」均锁定。</p></div>
+        <div class="step"><h4>作答</h4><p>播放后解锁，选择评分 / 判断 / 偏好。</p></div>
+        <div class="step"><h4>下一屏</h4><p>作答完成后「下一屏」按钮亮起；点推进进入下一试次，进度自动落盘。</p></div>
+        <div class="step"><h4>进度条</h4><p>顶部显示「当前屏 / 总屏数」与百分比进度。</p></div>
+      </div>
+      <img class="img-real" src="/images/guide/09_listen_mos_trial.png?v=20260826b" alt="听音打分板总体布局：顶部进度条 + 播放器 + 作答区 + 上一屏/下一屏">
+    </section>
+
+    <section id="sec6">
+      <h2><i class="bi bi-display"></i>6. 各测试类型的作答界面</h2>
+
+      <h3>6.1 MOS / 带参考 MOS</h3>
+      <ul>
+        <li><strong>MOS</strong>：单音频播放器 + 评分按钮组（5 档或 9 档）。</li>
+        <li><strong>带参考 MOS</strong>：上方为「参考」播放器，下方为「样本」播放器，再下方为评分按钮；可展开「音频特征对比面板」查看客观差异（仅供辅助参考）。</li>
+        <li>听完样本后选分，自动记录评分与反应时。</li>
+      </ul>
+      <img class="img-real" src="/images/guide/09_listen_mos_trial.png?v=20260826b" alt="MOS 作答屏：波形播放器 + 9档评分按钮">
+      <img class="img-real" src="/images/guide/10_listen_mosref_trial.png?v=20260826b" alt="带参考 MOS 作答屏：参考播放器 + 样本播放器 + 评分按钮 + 特征对比面板">
+
+      <h3>6.2 MUSHRA</h3>
+      <ul>
+        <li>顶部「参考」播放器；下方每个条件一行：播放器 + 水平滑块（0=差，100=优）。</li>
+        <li>滑块下方有等级刻度（很差/差/一般/好/很好）与实时分值。</li>
+        <li>每个条件<strong>需先播放才能解锁该行滑块</strong>；全部条件播放后才允许提交本屏。</li>
+        <li>一屏可含隐藏参考（应打接近 100），用于校验听音人可靠性。</li>
+      </ul>
+      <div class="alert-box alert-info"><i class="bi bi-info-circle-fill"></i><div>当前平台暂无 MUSHRA 实验数据，MUSHRA 作答界面与带参考 MOS 类似但每条件各一行水平滑块（0–100），此处暂以文字描述，待创建 MUSHRA 实验后补充截图。</div></div>
+
+      <h3>6.3 偏好比较（ABX）</h3>
+      <ul>
+        <li>左右并排两个播放器（A / B），均需播放后才解锁选择。</li>
+        <li>选择「更喜欢 A」「更喜欢 B」，开启「无法判断」时另有弃权按钮。</li>
+        <li>A/B 呈现位置已随机化，避免位置偏好。</li>
+      </ul>
+      <img class="img-real" src="/images/guide/11_listen_abx_trial.png?v=20260826b" alt="ABX 作答屏：左右 A/B 播放器 + 偏好选择按钮">
+
+      <h3>6.4 异常检测（detection）</h3>
+      <ul>
+        <li>单音频播放器 + 判断按钮：「有异常」「无异常」（开启时还有「无法判断」）。</li>
+        <li>听完样本后判断是否听到异常（卡顿/杂音/断裂/缺失）。</li>
+      </ul>
+      <img class="img-real" src="/images/guide/12_listen_detection_trial.png?v=20260826b" alt="异常检测作答屏：播放器 + 有异常/无异常判断按钮">
+    </section>
+
+    <section id="sec7">
+      <h2><i class="bi bi-arrow-counterclockwise"></i>7. 断点续传与回改</h2>
+
+      <h3>7.1 断点续传</h3>
+      <ul>
+        <li>进度（当前试次位置）与作答均实时写入服务端，并在浏览器 localStorage 留存断点。</li>
+        <li>刷新页面、关闭浏览器或中途退出后，再次进入同一实验会<strong>自动恢复到上次未答位置</strong>，已答数据不丢失。</li>
+        <li>若恢复的会话已全部作答（此前完成过），则进入回改态。</li>
+      </ul>
+
+      <h3>7.2 回改（已完成会话复查）</h3>
+      <ul>
+        <li>完成过的会话可重新打开，从第一屏开始复查。</li>
+        <li>回改态下顶部出现<strong>试次跳转导航条</strong>（数字圆点：当前高亮、已答变色），可点击任意屏直接跳转修改。</li>
+        <li>修改后保存覆盖原作答（幂等：同一试次+样本重复提交则覆盖）。</li>
+      </ul>
+      <img class="img-real" src="/images/guide/09_listen_mos_trial.png?v=20260826b" alt="听音界面顶部试次跳转导航条">
+    </section>
+
+    <section id="sec8">
+      <h2><i class="bi bi-graph-up-arrow"></i>8. 结果分析与报表导出</h2>
+
+      <h3>8.1 查看结果</h3>
+      <p>在实验卡片点 <strong>「结果」</strong>，弹出结果弹窗，按类型展示：</p>
+      <p><strong>通用统计卡片</strong>：完成会话数、听音人数、作答总数。</p>
+
+      <h4>得分型（mos / mos_ref / mushra）</h4>
+      <ul>
+        <li>各条件得分统计柱状图（均值 ± 95% 置信区间），tooltip 含 n、std、CI、Q1/Q3、IQR。</li>
+        <li>得分分布箱线图（min/Q1/中位数/Q3/max 五数）。</li>
+        <li>听音人评分尺度图（个人均值/std/作答数）。</li>
+        <li><strong>听音人相对一致性 ICC(C,1)</strong>：只看排序是否一致，忽略偏严/偏松。&lt;0.5 差，0.5–0.75 中，0.75–0.9 好，&gt;0.9 优。</li>
+        <li><strong>异常听音人提示</strong>：系统自动标记评分可能异常者（如均值极端、std 异常、与群体排名不一致），建议复核。</li>
+        <li>MUSHRA 额外：隐藏参考得分均值（应接近 100，偏低则相关听音人数据可疑）。</li>
+      </ul>
+
+      <h4>偏好比较（abx）</h4>
+      <ul>
+        <li>各配对选择比例堆叠条形图。</li>
+        <li><strong>Bradley-Terry 偏好能力排行</strong>：由所有成对比较拟合得出对数能力值（均值 0），比单纯计数更稳健，能间接估计未直接配对音频间的相对偏好；冠军高亮。</li>
+        <li><strong>胜率矩阵热力图</strong>：行 vs 列，单元格为行音频胜次/对局数，颜色越绿越占优。</li>
+      </ul>
+
+      <h4>异常检测（detection）</h4>
+      <ul>
+        <li>检出率曲线（横轴丢包率 → 检出「有异常」比例）。</li>
+        <li>感知阈值结论：虚警率（0% 误报）、50% 检出率阈值（表面感知）、d'=1 阈值（稳健工程门限）。建议无线丢包率控制在 d'=1 阈值以下。</li>
+      </ul>
+
+      <p><strong>逐条明细表</strong>：每条作答的听音人、试次、样本、得分/选择、耗时，可滚动查看。</p>
+
+      <img class="img-real" src="/images/guide/07_subjective_result_modal.png?v=20260826b" alt="结果弹窗：统计卡片 + 条件得分柱状图 + 箱线图">
+      <img class="img-real" src="/images/guide/20_result_mosref.png?v=20260826b" alt="ICC 一致性卡片 + 异常听音人提示">
+      <img class="img-real" src="/images/guide/18_result_abx.png?v=20260826b" alt="ABX 结果：Bradley-Terry 排行条形图 + 胜率矩阵热力图">
+      <img class="img-real" src="/images/guide/19_result_detection.png?v=20260826b" alt="异常检测结果：检出率曲线 + 阈值结论">
+
+      <h3>8.2 导出 PDF 报表</h3>
+      <p>结果弹窗内点 <strong>「导出 PDF」</strong>，生成完整报表并下载，同时留档到服务端结果目录。报表含：封面概览 + 统计图表（matplotlib 渲染）+ 汇总表格 + 逐条明细，按实验类型自动取舍得分型/偏好型内容。</p>
+      <div class="alert-box alert-info"><i class="bi bi-info-circle-fill"></i><div>前端展示方案（图表/表格样式）若改动，需同步检查导出 PDF 的格式是否需要相应调整。</div></div>
+      <img class="img-real" src="/images/guide/07_subjective_result_modal.png?v=20260826b" alt="导出 PDF 按钮与报表下载">
+    </section>
+
+    <section id="sec9">
+      <h2><i class="bi bi-clipboard-check"></i>9. 注意事项与常见问题</h2>
+
+      <h3>9.1 实验组织者注意</h3>
+      <ul>
+        <li><strong>激活前务必自检 stimuli 配置</strong>：角色（参考/条件）、分组、配对是否符合该类型要求，否则激活会报错且提示原因。</li>
+        <li><strong>detection 必须包含 0% 干净音频</strong>，否则无法计算虚警率与 d' 阈值。</li>
+        <li><strong>ABX 指定配对后</strong>，被占用的音频不再进未分组池；确保每个音频都能参与至少一个配对，否则激活报「以下音频无法配对」。</li>
+        <li><strong>删除实验必须用完整 UUID</strong>，截短 ID 会静默返回 200 但不删文件，删后用 <code>ls</code> 复核。</li>
+        <li><strong>mos_ref 的特征预计算</strong>在激活时后台进行；若未完成，评测时会现场补算（首次较慢），不影响激活。</li>
+        <li>仅草稿态可改 stimuli/config；激活后只能重命名，需改配置请重建实验。</li>
+      </ul>
+
+      <h3>9.2 听音人注意</h3>
+      <ul>
+        <li><strong>必须登录内网账号</strong>，系统按账号记录听音人身份。</li>
+        <li><strong>先播后评</strong>：未播放样本无法作答，请使用耳机在安静环境下完成。</li>
+        <li><strong>中途可退出</strong>：进度自动保存，回来从上次位置继续，不必一次做完。</li>
+        <li><strong>音频令牌会过期</strong>：若停留过久后播放报错，刷新页面即可重新加载（已答数据不丢）。</li>
+        <li><strong>回改</strong>：完成后仍可重新进入修改，修改会覆盖原作答。</li>
+      </ul>
+
+      <h3>9.3 常见问题</h3>
+      <div class="faq-item"><div class="q">激活报「无法编排任何试次」？</div><div class="a">检查角色配置（参考/条件是否齐全）、配对是否完整。</div></div>
+      <div class="faq-item"><div class="q">听音看不到实验？</div><div class="a">实验未激活或已关闭；仅「进行中」可见。</div></div>
+      <div class="faq-item"><div class="q">播放器 401 / 播不出声？</div><div class="a">音频令牌过期，刷新页面即可。</div></div>
+      <div class="faq-item"><div class="q">删除后实验仍在？</div><div class="a">用了截短 ID，需用完整 UUID 重删。</div></div>
+      <div class="faq-item"><div class="q">结果页空白？</div><div class="a">暂无完成的听音会话；至少 1 人完成作答后才有数据。</div></div>
+      <div class="faq-item"><div class="q">导出 PDF 失败？</div><div class="a">暂无作答数据；先确保有已完成会话。</div></div>
+    </section>
+
+    <footer>
+      主观听音测试平台使用手册 · 2026-08-25 · 如需后端 API 细节参见服务内「API 文档」标签页
+    </footer>
+
+  </div>
+</div>
+
+<script>
+  // 目录高亮跟随滚动
+  const links = document.querySelectorAll('#toc a');
+  const sections = Array.from(links).map(a => document.querySelector(a.getAttribute('href')));
+  function onScroll() {
+    let cur = sections[0];
+    const y = window.scrollY + 120;
+    for (const s of sections) { if (s && s.offsetTop <= y) cur = s; }
+    links.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + cur.id));
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+  onScroll();
+
+  // 图片点击放大
+  (function() {
+    const overlay = document.createElement('div');
+    overlay.className = 'img-overlay';
+    const bigImg = document.createElement('img');
+    overlay.appendChild(bigImg);
+    document.body.appendChild(overlay);
+    overlay.addEventListener('click', () => overlay.classList.remove('active'));
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') overlay.classList.remove('active'); });
+    document.querySelectorAll('.img-real').forEach(img => {
+      img.addEventListener('click', () => {
+        bigImg.src = img.src;
+        overlay.classList.add('active');
+      });
+    });
+  })();
+</script>
+</body>
+</html>

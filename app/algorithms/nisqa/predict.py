@@ -1,3 +1,4 @@
+import gc
 import os
 from .nisqa_lib.NISQA_model import NisqaModel
 import argparse
@@ -6,34 +7,10 @@ import argparse
 def nisqa_predict(mode, deg=None, deg_list=None, data_dir=None, output_dir='', csv_file=None, model: str = 'nisqa_3000.tar',
                   csv_deg=None,
                   num_workers=0, bs=10):
-    """
-    NISQA 模型预测。
-
-    model 参数可以是：
-    - 绝对路径（如 /data/models/nisqa_3000.tar）→ 直接使用
-    - 文件名（如 nisqa_3000.tar）→ 从本模块所在目录的 weights/ 子目录加载
-    """
-    # 解析模型路径：绝对路径直接使用，相对路径从 weights/ 目录加载
-    if os.path.isabs(model):
-        pretrained_model = model
-    else:
-        pretrained_model = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            'weights',
-            model
-        )
-
-    if not os.path.exists(pretrained_model):
-        raise FileNotFoundError(
-            f"NISQA 模型文件未找到: {pretrained_model}\n"
-            f"请将模型文件放置于以下任一位置：\n"
-            f"  1. {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'weights', model)}\n"
-            f"  2. 任意路径，通过绝对路径传入 model 参数"
-        )
-
+    # 直接使用传入的参数，不使用argparse解析命令行
     args = {
         'mode': mode,
-        'pretrained_model': pretrained_model,
+        'pretrained_model': os.path.join(os.path.dirname(os.path.abspath(__file__)), 'weights', model),
         'deg': deg,
         'deg_list': deg_list,
         'data_dir': data_dir,
@@ -72,10 +49,8 @@ def nisqa_predict(mode, deg=None, deg_list=None, data_dir=None, output_dir='', c
 
     nisqa_model = NisqaModel(args)
     nisqa_ret = nisqa_model.predict()
-    # 注意：不再显式 del/gc.collect()。
-    # 1. gc.collect() 在多线程评分环境中是全局STW操作，会阻塞DNSMOS/UTMOS/Scoreq等并行线程
-    # 2. 模型由Python GC自然回收即可，CUDA显存由上游 torch.cuda.empty_cache() 统一管理
-    # 3. 若调用方需要复用模型实例，应直接使用 NisqaModel 而非本函数
+    del nisqa_model
+    gc.collect()
     return nisqa_ret
 
 

@@ -1,0 +1,10 @@
+{
+ "raw": "family=qwen_audio_jev\ntask=cls\nmode=offline\ncustom_schema_output={\"schema\":\"qwen_audio_jev.decision.v1\",\"data\":{\"answers\":{\"q1\":{\"score_mapping\":{\"formula\":\"mapped_score = sum(probabilities[i] * values[i])\",\"values\":{\"4\":5,\"2\":3,\"3\":4,\"1\":2,\"0\":1}},\"legend\":{\"4\":\"Excellent (5)\",\"2\":\"Fair (3)\",\"3\":\"Good (4)\",\"1\":\"Poor (2)\",\"0\":\"Very poor (1)\"},\"score\":3.756531270645628,\"probabilities\":{\"4\":0.828878299080151,\"2\":0.046711814433398877,\"3\":0.11424512231985563,\"1\":0.004859078498659462,\"0\":0.0053056856679349973},\"mapped_score\":4.7565312706456275,\"type\":\"score\"}},\"model\":\"qwen-audio-3.1-jev-tiny\"}}\n",
+ "stderr": ", compute capability 8.9, VMM: yes, VRAM: 24082 MiB\n  Device 4: NVIDIA GeForce RTX 4090, compute capability 8.9, VMM: yes, VRAM: 24082 MiB\n  Device 5: NVIDIA GeForce RTX 4090, compute capability 8.9, VMM: yes, VRAM: 24082 MiB\n  Device 6: NVIDIA GeForce RTX 4090, compute capability 8.9, VMM: yes, VRAM: 24082 MiB\n  Device 7: NVIDIA GeForce RTX 4090, compute capability 8.9, VMM: yes, VRAM: 24082 MiB\n",
+ "returncode": 0,
+ "dim": "noisiness",
+ "id": "noisiness-5",
+ "target": 0.4427201583333302,
+ "audio": "/tmp/jev_demo_audios/989c7a99436de30a8236dc8c.wav",
+ "secs": 2.1
+}

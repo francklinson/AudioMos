@@ -6,7 +6,6 @@
 import asyncio
 import json
 import logging
-import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -197,9 +196,15 @@ class TaskQueue:
                         )
                     else:
                         await self._processor(task)
-                task.status = TaskStatus.COMPLETED
-                task.progress = 100
-                task.message = "处理完成"
+                # processor 返回后检查取消标志：处理期间被取消则保持 CANCELLED，
+                # 不覆盖为 COMPLETED（否则取消无效、状态统计失真）
+                if task._cancelled:
+                    task.status = TaskStatus.CANCELLED
+                    task.message = "已取消"
+                else:
+                    task.status = TaskStatus.COMPLETED
+                    task.progress = 100
+                    task.message = "处理完成"
 
             except asyncio.TimeoutError:
                 logger.error(f"[TaskQueue] 超时 {task.task_id} ({task.timeout}s)")

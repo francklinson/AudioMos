@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>客观听音测试 · 使用手册</title>
+<link rel="stylesheet" href="/vendor/css/bootstrap-icons.min.css">
+<style>
+  :root {
+    --primary: #667eea;
+    --primary-dark: #5a6fd6;
+    --secondary: #764ba2;
+    --success: #52c41a;
+    --info: #1890ff;
+    --warning: #faad14;
+    --danger: #ff4d4f;
+    --bg: #f0f2f5;
+    --card: #ffffff;
+    --text: #2c2c3a;
+    --text-muted: #8a8a9a;
+    --border: #e6e8f0;
+    --radius: 14px;
+    --shadow: 0 2px 12px rgba(0,0,0,.06);
+    --shadow-hover: 0 10px 34px rgba(102,126,234,.16);
+    --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFaFang SC', 'Microsoft YaHei', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: var(--font);
+    background: linear-gradient(135deg, #f0f2f5 0%, #e8ecf8 35%, #f5f0fa 65%, #f0f2f5 100%);
+    background-attachment: fixed;
+    margin: 0; color: var(--text); line-height: 1.75; font-size: 15px;
+  }
+  .layout { max-width: 1200px; margin: 0 auto; padding: 28px 24px 80px; display: grid; grid-template-columns: 230px 1fr; gap: 32px; }
+  .toc {
+    position: sticky; top: 24px; align-self: start;
+    background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow);
+    padding: 18px 16px; max-height: calc(100vh - 48px); overflow-y: auto;
+  }
+  .toc h4 { font-size: .8rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px; margin: 0 0 12px; }
+  .toc a {
+    display: block; padding: 7px 12px; border-radius: 8px; text-decoration: none;
+    color: var(--text-muted); font-size: .86rem; transition: all .18s; border-left: 3px solid transparent;
+  }
+  .toc a:hover { color: var(--primary); background: rgba(102,126,234,.07); }
+  .toc a.active { color: var(--primary); background: rgba(102,126,234,.1); border-left-color: var(--primary); font-weight: 600; }
+
+  .content { min-width: 0; }
+  .content section { margin-bottom: 48px; scroll-margin-top: 24px; }
+  .content h2 {
+    font-size: 1.45rem; margin: 0 0 18px; padding-bottom: 12px;
+    border-bottom: 2px solid var(--border); display: flex; align-items: center; gap: .5rem;
+  }
+  .content h2 i { color: var(--primary); }
+  .content h3 { font-size: 1.1rem; margin: 28px 0 12px; color: var(--secondary); }
+  .content h4 { font-size: .98rem; margin: 18px 0 8px; color: var(--text); }
+  .content p { margin: 0 0 12px; }
+  .content ul, .content ol { padding-left: 1.4em; margin: 0 0 14px; }
+  .content li { margin-bottom: 6px; }
+  .content strong { color: var(--text); }
+
+  .lead-box {
+    background: linear-gradient(135deg, rgba(102,126,234,.08), rgba(118,75,162,.08));
+    border: 1px solid rgba(102,126,234,.18); border-radius: var(--radius);
+    padding: 20px 24px; margin-bottom: 28px;
+  }
+  .lead-box p { margin: 0; color: var(--text-muted); font-size: .92rem; }
+
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: .9rem; background: var(--card); border-radius: 10px; overflow: hidden; box-shadow: var(--shadow); }
+  th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { background: linear-gradient(135deg, rgba(102,126,234,.1), rgba(118,75,162,.08)); color: var(--secondary); font-weight: 600; font-size: .85rem; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: rgba(102,126,234,.03); }
+
+  code { background: rgba(102,126,234,.1); color: var(--primary-dark); padding: 2px 7px; border-radius: 5px; font-size: .88em; font-family: 'SF Mono','Fira Code',monospace; }
+  .badge-tag { display: inline-block; background: var(--bg); color: var(--text-muted); border: 1px solid var(--border); padding: 2px 9px; border-radius: 12px; font-size: .78rem; margin: 0 3px; }
+  .badge-ref { background: rgba(24,144,255,.12); color: #0c5fa8; }
+  .badge-noref { background: rgba(82,196,26,.12); color: #2f7d10; }
+
+  .alert-box { border-radius: 10px; padding: 14px 18px; margin: 16px 0; font-size: .9rem; display: flex; gap: 10px; }
+  .alert-box i { font-size: 1.1rem; margin-top: 2px; }
+  .alert-info { background: rgba(24,144,255,.09); border-left: 4px solid var(--info); color: #0c5fa8; }
+  .alert-warn { background: rgba(250,173,20,.1); border-left: 4px solid var(--warning); color: #9a6b00; }
+  .alert-danger { background: rgba(255,77,79,.08); border-left: 4px solid var(--danger); color: #b3261e; }
+
+  .steps { counter-reset: step; margin: 16px 0; }
+  .step { position: relative; padding: 14px 18px 14px 56px; background: var(--card); border-radius: 10px; box-shadow: var(--shadow); margin-bottom: 10px; }
+  .step::before {
+    counter-increment: step; content: counter(step);
+    position: absolute; left: 16px; top: 50%; transform: translateY(-50%);
+    width: 28px; height: 28px; border-radius: 50%;
+    background: linear-gradient(135deg, var(--primary), var(--secondary)); color: #fff;
+    display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: .85rem;
+  }
+  .step h4 { margin: 0 0 4px; font-size: .95rem; }
+  .step p { margin: 0; font-size: .88rem; color: var(--text-muted); }
+
+  .metric-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; margin: 16px 0; }
+  .metric-card { background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); padding: 16px 18px; border-left: 4px solid var(--primary); }
+  .metric-card.ref { border-left-color: var(--info); }
+  .metric-card.noref { border-left-color: var(--success); }
+  .metric-card .m-name { font-weight: 600; font-size: 1rem; margin-bottom: 2px; }
+  .metric-card .m-type { font-size: .74rem; margin-bottom: 8px; }
+  .metric-card .m-type.ref { color: #0c5fa8; }
+  .metric-card .m-type.noref { color: #2f7d10; }
+  .metric-card .m-desc { font-size: .84rem; color: var(--text); margin-bottom: 6px; }
+  .metric-card .m-range { font-size: .78rem; color: var(--text-muted); }
+
+  .img-real { width: 100%; border-radius: var(--radius); box-shadow: var(--shadow); margin: 18px 0; border: 1px solid var(--border); cursor: zoom-in; transition: transform .2s; }
+  .img-real:hover { box-shadow: var(--shadow-hover); }
+  .img-overlay { display: none; position: fixed; inset: 0; z-index: 9999; background: rgba(0,0,0,.75); align-items: center; justify-content: center; cursor: zoom-out; }
+  .img-overlay.active { display: flex; }
+  .img-overlay img { max-width: 95vw; max-height: 95vh; border-radius: 8px; box-shadow: 0 8px 40px rgba(0,0,0,.4); }
+
+  .faq-item { background: var(--card); border-radius: 10px; box-shadow: var(--shadow); padding: 14px 18px; margin-bottom: 10px; }
+  .faq-item .q { font-weight: 600; color: var(--secondary); margin-bottom: 4px; font-size: .92rem; }
+  .faq-item .q::before { content: "Q  "; color: var(--primary); }
+  .faq-item .a { font-size: .88rem; color: var(--text-muted); }
+  .faq-item .a::before { content: "A  "; color: var(--success); font-weight: 700; }
+
+  footer { text-align: center; color: var(--text-muted); font-size: .82rem; padding: 30px 0 10px; border-top: 1px solid var(--border); margin-top: 40px; }
+
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: 1fr; }
+    .toc { position: static; max-height: none; margin-bottom: 24px; }
+  }
+</style>
+</head>
+<body>
+
+<div class="layout">
+  <nav class="toc" id="toc">
+    <h4><i class="bi bi-list-ul"></i> 目录</h4>
+    <a href="#sec1">1. 平台简介</a>
+    <a href="#sec2">2. 准备参考音频</a>
+    <a href="#sec3">3. 上传待测音频</a>
+    <a href="#sec4">4. 选择计算指标</a>
+    <a href="#sec5">5. 提交与进度</a>
+    <a href="#sec6">6. 查看结果</a>
+    <a href="#sec7">7. 导出报表</a>
+    <a href="#sec8">8. 指标详解</a>
+    <a href="#sec9">9. 注意事项与 FAQ</a>
+  </nav>
+
+  <div class="content">
+
+    <div class="lead-box">
+      <p><i class="bi bi-info-circle"></i> &nbsp;本手册指导如何使用平台的「客观测评」功能，对音频进行自动化客观质量评分。手册内截图均为实际界面截取，点击图片可查看大图。</p>
+    </div>
+
+    <section id="sec1">
+      <h2><i class="bi bi-bar-chart-fill"></i>1. 平台简介</h2>
+      <p>客观测评通过算法模型自动计算音频的客观质量指标，无需人工听音，适合批量、可重复的质量评估。平台接收待测音频后，自动完成<strong>参考匹配 → 切分对齐 → 并行评分 → 生成报告</strong>全流程，并以表格、图表、PDF/Excel 形式输出结果。</p>
+      <p>客观指标分两类：</p>
+      <ul>
+        <li><span class="badge-tag badge-ref">有参考</span> 需要提供对应参考音频，比较待测与参考的差异（PESQ / STOI / SISDR / WER / TCF）。</li>
+        <li><span class="badge-tag badge-noref">无参考</span> 直接对待测音频打分，无需参考（DNSMOS / NISQA / Scoreq / UTMOS 及 DNSMOS-C/Pro 系列）。</li>
+      </ul>
+      <img class="img-real" src="/images/guide/01_objective_home.png?v=20260826b" alt="客观测评标签页总体布局：上传区 + 计算指标区 + 提交按钮 + 统计卡片 + 任务列表">
+    </section>
+
+    <section id="sec2">
+      <h2><i class="bi bi-database-fill"></i>2. 准备参考音频</h2>
+      <p>若使用<strong>有参考指标</strong>（PESQ/STOI/SISDR/WER/TCF），需先在「参考音频」标签页上传对应参考音频。系统按文件名匹配待测与参考。</p>
+      <div class="alert-box alert-warn"><i class="bi bi-exclamation-triangle-fill"></i><div>参考音频需<strong>注册</strong>到平台后才参与匹配——手动放进 <code>data/ref</code> 但未注册的音频<strong>不参与匹配</strong>。请通过「参考音频」页面上传注册。</div></div>
+      <div class="steps">
+        <div class="step"><h4>进入参考音频页</h4><p>切换到「参考音频」标签页。</p></div>
+        <div class="step"><h4>上传</h4><p>点击或拖拽 wav/mp3 文件到上传区，点「开始上传」。</p></div>
+        <div class="step"><h4>补充元数据（可选）</h4><p>对每个参考音频可填写描述与 Ground Truth 文本（用于 WER 评估）。</p></div>
+      </div>
+      <img class="img-real" src="/images/guide/04_reference_page.png?v=20260826b" alt="参考音频页：上传区 + 已注册参考列表">
+      <div class="alert-box alert-info"><i class="bi bi-info-circle-fill"></i><div>仅用<strong>无参考指标</strong>时无需准备参考音频，可跳过本节。</div></div>
+    </section>
+
+    <section id="sec3">
+      <h2><i class="bi bi-cloud-arrow-up"></i>3. 上传待测音频</h2>
+      <p>回到「客观测评」标签页，将待测音频拖入上传区或点击选择，支持多选。</p>
+      <ul>
+        <li>支持格式：<code>.wav</code> / <code>.mp3</code>。</li>
+        <li>非音频文件会被自动过滤并提示。</li>
+        <li>文件名应与参考音频可匹配（有参考指标时）；匹配规则按文件名主干对应。</li>
+      </ul>
+      <img class="img-real" src="/images/guide/01_objective_home.png?v=20260826b" alt="待测音频上传区与已选文件提示">
+    </section>
+
+    <section id="sec4">
+      <h2><i class="bi bi-sliders"></i>4. 选择计算指标</h2>
+      <p>点击「计算指标」区的「展开」按钮，勾选需要计算的指标。默认全选。可一键全选/全不选/恢复默认。</p>
+      <table>
+        <tr><th>分组</th><th>指标</th><th>是否需参考</th></tr>
+        <tr><td rowspan="5">有参考指标</td><td>PESQ / STOI / SISDR / WER / TCF</td><td><span class="badge-tag badge-ref">需要</span></td></tr>
+        <tr><td colspan="2" style="color:var(--text-muted);font-size:.84rem">缺参考音频的待测文件，对应有参考指标会记为缺失（不报错，结果中显示空）。</td></tr>
+        <tr><td rowspan="10">无参考指标</td><td>DNSMOS / NISQA / Scoreq / UTMOS</td><td><span class="badge-tag badge-noref">不需要</span></td></tr>
+        <tr><td>DNSMOS-C 系列（NISQA / BVCC / Tencent 三套 checkpoint）</td><td><span class="badge-tag badge-noref">不需要</span></td></tr>
+        <tr><td>DNSMOSPro 系列（NISQA / BVCC / VCC2018 三套 checkpoint）</td><td><span class="badge-tag badge-noref">不需要</span></td></tr>
+              </table>
+      <div class="alert-box alert-info"><i class="bi bi-info-circle-fill"></i><div>DNSMOS-C / DNSMOSPro 为基于不同训练集的细分子指标（torch.jit 模型），用于更细致的对比分析。</div></div>
+      <img class="img-real" src="/images/guide/02_objective_metrics_expanded.png?v=20260826b" alt="计算指标展开区：有参考/无参考折叠面板 + 勾选项">
+    </section>
+
+    <section id="sec5">
+      <h2><i class="bi bi-send"></i>5. 提交与进度</h2>
+      <p>选好指标并确认上传文件后，点击「提交」按钮创建任务。任务进入处理流程，经历以下步骤：</p>
+      <div class="steps">
+        <div class="step"><h4>上传文件中</h4><p>上传待测音频到服务端。</p></div>
+        <div class="step"><h4>匹配参考音频</h4><p>按文件名为每个待测音频匹配参考（有参考指标时）。</p></div>
+        <div class="step"><h4>切分音频</h4><p>对齐参考与待测，按段切分（长音频分段评分）。</p></div>
+        <div class="step"><h4>计算 MOS 得分</h4><p>并行计算所选各项指标。任务卡片实时显示当前步骤与进度。</p></div>
+        <div class="step"><h4>生成报告</h4><p>汇总结果，生成可导出报表。</p></div>
+        <div class="step"><h4>处理完成</h4><p>任务卡片显示综合得分，可查看结果 / 下载。</p></div>
+      </div>
+      <p>顶部统计卡片显示：总任务数、已完成、处理中。任务列表按时间倒序分页展示，含耗时、指标、综合得分摘要。</p>
+      <img class="img-real" src="/images/guide/03_objective_tasklist.png?v=20260826b" alt="任务卡片：进度步骤条 + 综合得分徽章">
+    </section>
+
+    <section id="sec6">
+      <h2><i class="bi bi-table"></i>6. 查看结果</h2>
+      <p>任务完成后点「查看」打开结果弹窗，展示逐文件得分表格：</p>
+      <ul>
+        <li><strong>列</strong>：文件名 + 各选中指标列 + 试听列。</li>
+        <li><strong>色阶</strong>：数值列按列内 min/max 自动着色，低分偏红、高分偏绿，一眼定位质量差异。</li>
+        <li><strong>排序</strong>：点表头或用排序下拉框按任一指标升/降序排，便于排名。</li>
+        <li><strong>筛选</strong>：按文件名关键词筛选。</li>
+        <li><strong>分页</strong>：大表自动分页，底部显示当前区间与翻页。</li>
+        <li><strong>试听</strong>：每行带内嵌播放器，可在线试听该文件（令牌有时效，过期刷新即可）。</li>
+      </ul>
+      <img class="img-real" src="/images/guide/21_objective_result_modal.png?v=20260826b" alt="结果表格：色阶 + 排序/筛选工具栏 + 试听列">
+    </section>
+
+    <section id="sec7">
+      <h2><i class="bi bi-file-earmark-pdf"></i>7. 导出报表</h2>
+      <p>结果弹窗右上角提供两个导出按钮：</p>
+      <ul>
+        <li><strong>导出 PDF</strong>：生成完整报表（封面 + 统计 + 排名图 + 指标汇总表 + 明细表 + 附录），weasyprint + matplotlib 渲染，同时留档服务端结果目录。</li>
+        <li><strong>下载 Excel</strong>：导出逐文件得分明细表（含鉴权，下载链接有时效）。</li>
+      </ul>
+      <div class="alert-box alert-warn"><i class="bi bi-exclamation-triangle-fill"></i><div>Excel 下载链接带鉴权令牌，令牌过期会 401，刷新页面后重新点击即可。</div></div>
+      <img class="img-real" src="/images/guide/21_objective_result_modal.png?v=20260826b" alt="导出 PDF / Excel 按钮 + 报表下载">
+    </section>
+
+    <section id="sec8">
+      <h2><i class="bi bi-bookmark-star"></i>8. 指标详解</h2>
+
+      <h3>有参考指标</h3>
+      <div class="metric-grid">
+        <div class="metric-card ref">
+          <div class="m-name">PESQ</div>
+          <div class="m-type ref">有参考 · 语音感知质量</div>
+          <div class="m-desc">ITU-T P.862，评估待测相对参考的感知语音质量，针对语音频段优化。</div>
+          <div class="m-range">范围 -0.5 ~ 4.5（越高越好）</div>
+        </div>
+        <div class="metric-card ref">
+          <div class="m-name">STOI</div>
+          <div class="m-type ref">有参考 · 可懂度</div>
+          <div class="m-desc">短时客观可懂度，衡量语音可被听懂的程度，对降噪/通信场景敏感。</div>
+          <div class="m-range">范围 0 ~ 1（越高越好）</div>
+        </div>
+        <div class="metric-card ref">
+          <div class="m-name">SISDR</div>
+          <div class="m-type ref">有参考 · 尺度不变信噪比</div>
+          <div class="m-desc">尺度不变信号失真比，衡量源分离/增强后的信号保真度。</div>
+          <div class="m-range">单位 dB（越高越好，可为负）</div>
+        </div>
+        <div class="metric-card ref">
+          <div class="m-name">WER</div>
+          <div class="m-type ref">有参考 · 词错误率</div>
+          <div class="m-desc">语音识别词错误率，需参考音频填写 Ground Truth 文本。衡量内容可识别度。</div>
+          <div class="m-range">范围 0 起（越低越好，0 为完全正确）</div>
+        </div>
+        <div class="metric-card ref">
+          <div class="m-name">TCF</div>
+          <div class="m-type ref">有参考 · 时间对齐</div>
+          <div class="m-desc">时间相关性/对齐度指标，反映待测与参考在时间轴上的一致性。</div>
+          <div class="m-range">范围 0 ~ 1（越高越好）</div>
+        </div>
+      </div>
+
+      <h3>无参考指标</h3>
+      <div class="metric-grid">
+        <div class="metric-card noref">
+          <div class="m-name">DNSMOS</div>
+          <div class="m-type noref">无参考 · 整体 MOS</div>
+          <div class="m-desc">微软 DNS Challenge 的无参考 MOS 预测，直接对待测音频打分。</div>
+          <div class="m-range">范围 1 ~ 5（越高越好）</div>
+        </div>
+        <div class="metric-card noref">
+          <div class="m-name">NISQA</div>
+          <div class="m-type noref">无参考 · 语音质量</div>
+          <div class="m-desc">基于深度学习的无参考语音质量评估，针对通信语音。</div>
+          <div class="m-range">范围 1 ~ 5（越高越好）</div>
+        </div>
+        <div class="metric-card noref">
+          <div class="m-name">Scoreq</div>
+          <div class="m-type noref">无参考 · 语音质量</div>
+          <div class="m-desc">无参考客观语音质量打分模型。</div>
+          <div class="m-range">范围 1 ~ 5（越高越好）</div>
+        </div>
+        <div class="metric-card noref">
+          <div class="m-name">UTMOS</div>
+          <div class="m-type noref">无参考 · MOS 预测</div>
+          <div class="m-desc">基于弱监督/大规模数据的 MOS 预测，鲁棒性较好。</div>
+          <div class="m-range">范围 1 ~ 5（越高越好）</div>
+        </div>
+        <div class="metric-card noref">
+          <div class="m-name">DNSMOS-C 系列</div>
+          <div class="m-type noref">无参考 · 细分子指标</div>
+          <div class="m-desc">DNSMOS-C 按 NISQA / BVCC / Tencent 三套训练 checkpoint 分别给出的 MOS。</div>
+          <div class="m-range">范围 1 ~ 5（越高越好）</div>
+        </div>
+        <div class="metric-card noref">
+          <div class="m-name">DNSMOSPro 系列</div>
+          <div class="m-type noref">无参考 · 细分子指标</div>
+          <div class="m-desc">DNSMOSPro 按 NISQA / BVCC / VCC2018 三套训练 checkpoint 分别给出的 MOS。</div>
+          <div class="m-range">范围 1 ~ 5（越高越好）</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="sec9">
+      <h2><i class="bi bi-clipboard-check"></i>9. 注意事项与 FAQ</h2>
+      <h3>9.1 注意事项</h3>
+      <ul>
+        <li><strong>参考音频必须注册</strong>：仅放在 <code>data/ref</code> 但未通过页面上传注册的音频不参与匹配。</li>
+        <li><strong>文件名要对得上</strong>：有参考指标依赖文件名匹配；命名不一致会导致该文件有参考指标缺失。</li>
+        <li><strong>WER 需 Ground Truth</strong>：在参考音频编辑里填写文本，否则 WER 无法计算。</li>
+        <li><strong>长音频会自动切分</strong>：系统按段对齐评分，结果按切分段汇总。</li>
+        <li><strong>指标按需勾选</strong>：勾越多计算越慢；只关心无参考指标时可不准备参考音频。</li>
+        <li><strong>部署更新需重启服务</strong>：服务以 root 运行，改代码后需真正重启才生效；前端改动需强刷清缓存。</li>
+      </ul>
+
+      <h3>9.2 常见问题</h3>
+      <div class="faq-item"><div class="q">有参考指标结果全是空 / 0？</div><div class="a">参考音频未注册或文件名未匹配上。请在「参考音频」页确认参考已注册，且文件名与待测对应。</div></div>
+      <div class="faq-item"><div class="q">WER 列空白？</div><div class="a">参考音频未填写 Ground Truth 文本。编辑参考音频补填后重算。</div></div>
+      <div class="faq-item"><div class="q">下载 Excel 报 401？</div><div class="a">下载令牌过期，刷新页面后重新点击导出即可。</div></div>
+      <div class="faq-item"><div class="q">结果表格试听播不出？</div><div class="a">音频令牌过期，刷新页面重新打开结果弹窗即可。</div></div>
+      <div class="faq-item"><div class="q">任务一直处理中？</div><div class="a">大文件/多指标耗时较长；若长时间无变化，检查服务端日志或 GPU 占用。</div></div>
+    </section>
+
+    <footer>
+      客观听音测试使用手册 · 2026-08-25 · 如需后端 API 细节参见服务内「API 文档」标签页
+    </footer>
+
+  </div>
+</div>
+
+<script>
+  const links = document.querySelectorAll('#toc a');
+  const sections = Array.from(links).map(a => document.querySelector(a.getAttribute('href')));
+  function onScroll() {
+    let cur = sections[0];
+    const y = window.scrollY + 60;
+    for (const s of sections) { if (s && s.offsetTop <= y) cur = s; }
+    links.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + cur.id));
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+  onScroll();
+
+  // 图片点击放大
+  (function() {
+    const overlay = document.createElement('div');
+    overlay.className = 'img-overlay';
+    const bigImg = document.createElement('img');
+    overlay.appendChild(bigImg);
+    document.body.appendChild(overlay);
+    overlay.addEventListener('click', () => overlay.classList.remove('active'));
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') overlay.classList.remove('active'); });
+    document.querySelectorAll('.img-real').forEach(img => {
+      img.addEventListener('click', () => {
+        bigImg.src = img.src;
+        overlay.classList.add('active');
+      });
+    });
+  })();
+</script>
+</body>
+</html>

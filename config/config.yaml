@@ -6,6 +6,9 @@
 #   AUDIOMOS_PORT          服务端口
 #   AUDIOMOS_SECRET_KEY    JWT密钥(部署时必改)
 #   AUDIOMOS_ADMIN_PASSWORD 管理员密码
+#   AUDIOMOS_CAS_ENABLED   是否启用CAS代理登录(true/false，false则回退本地admin登录)
+#   AUDIOMOS_CAS_SERVER_URL CAS服务器地址
+#   AUDIOMOS_ADMIN_EMAILS  管理员邮箱白名单(逗号分隔)
 #   AUDIOMOS_CORS_ORIGINS  CORS允许来源(逗号分隔,如 "https://a.com,https://b.com")
 #   AUDIOMOS_REF_DIR       参考音频目录
 #   AUDIOMOS_UPLOAD_DIR    上传目录
@@ -29,17 +32,37 @@ server:
 # 安全认证配置
 auth:
   # JWT密钥,部署时请务必修改
-  # 生成方法(任选其一):
-  #   1. OpenSSL: openssl rand -hex 32
-  #   2. Python:   python -c "import secrets; print(secrets.token_hex(32))"
-  #   3. Linux:    head -c 32 /dev/urandom | xxd -p
-  secret_key: "your-secret-key-change-this-in-production"
+  # 生产环境必须通过环境变量 AUDIOMOS_SECRET_KEY 注入真实密钥，切勿提交真实密钥到仓库。
+  # JWT 签名密钥。生产环境建议改用环境变量 AUDIOMOS_SECRET_KEY 注入，
+  # 并通过 `openssl rand -hex 32` 生成新密钥（旧密钥勿复用）。
+  # 若此处保留为占位符哨兵 __CHANGE_ME_IN_PRODUCTION__，启动校验将拒绝启动。
+  # 2026-11-21 安全评审修复：此前真实密钥曾被提交入库（4380cf7 回滚 e8728bf 所致），
+  # 已视为泄露并轮换；现改回哨兵值，真实密钥仅经 .env.secret 注入，勿再写回此文件。
+  secret_key: "__CHANGE_ME_IN_PRODUCTION__"
   # Token过期时间(分钟) — 设为1440(24小时),避免短时间内刷新退出
   access_token_expire_minutes: 1440
-  # 默认管理员账号
+  # 音频令牌（scope=audio）有效期（秒）。该令牌经 ?token= 嵌入 URL 供
+  # wavesurfer 加载音频，需覆盖单屏听音停留时间；默认 1800 秒（30 分钟）。
+  # 前端另带到期前自动刷新兜底，故此处不宜过短（原硬编码 30 秒曾导致
+  # 听音中途令牌过期、后续试次音频全部 401，需重新进出实验才恢复）。
+  audio_token_ttl: 1800
+  # 降级本地管理员账号（仅在 CAS 关闭 cas_enabled=false 时生效）
   admin_username: "admin"
-  # 默认管理员密码(建议部署后立即修改)
-  admin_password: "tp123456"
+  # 降级本地管理员密码：默认留空，CAS 开启时不生效；CAS 关闭时必须通过
+  # 环境变量 AUDIOMOS_ADMIN_PASSWORD 或此处显式配置，否则启动失败。
+  admin_password: ""
+
+  # CAS 代理登录：拿到用户名密码后代理 POST 到正式 CAS /login，
+  # 据 TGC cookie 判定密码对错，成功后签发本系统自有 JWT。
+  # 详见 docs/cas-auth-integration-guide.md
+  cas_enabled: true
+  cas_server_url: "https://tplogin.tp-link.com.cn"
+  # CAS 账号邮箱域名，前端输入邮箱前缀时后端据此补全为完整邮箱。
+  cas_domain: "tp-link.com.cn"
+  # 管理员邮箱白名单（逗号分隔），如 "a@tp-link.com.cn,b@tp-link.com.cn"。
+  # 所有 TP-LINK 员工可登录；仅此名单内邮箱具备管理权限（创建/删除实验、删参考音频、看统计）。
+  # 也可通过环境变量 AUDIOMOS_ADMIN_EMAILS 配置，留空则无管理员。
+  admin_emails: "chenyajie@tp-link.com.cn,zhouchenghao@tp-link.com.cn,liuyiqin@tp-link.com.cn"
 
 # 路径配置 - 所有数据统一存储在 data/ 目录下
 paths:
@@ -53,18 +76,27 @@ paths:
   temp_dir: "./data/temp"
   # 模型文件目录
   models_dir: "./models"
+  # 主观评测数据目录（实验配置/刺激音频/听音会话）
+  subjective_dir: "./data/subjective"
 
 # CUDA配置
 cuda:
   # 是否使用CUDA
   enabled: true
-  # GPU设备ID (多卡部署时指定使用的GPU,如0/1/2/...)
+  # GPU设备ID
   device_id: 0
-  # GPU显存限制比例 (可选,null表示不限制; 建议值0.8表示限制为80%)
-  memory_fraction: null
-  # GPU显存监控阈值(MB)
-  warning_threshold_mb: 20000  # 警告阈值(20GB)
-  critical_threshold_mb: 23000  # 严重阈值(23GB,24GB显存的95%)
+  # 多卡自动使用策略
+  # 启用后: 不再掩码到 device_id 单卡, 保留全部GPU可见, 每个评分任务自动选择
+  #         当前空闲显存最多的GPU执行(单任务内单卡, 任务间在多卡间调度)
+  # 仅在检测到 device_count > 1 时自动生效; 单卡环境保持原有单卡行为(零回归)
+  # 设为 false 可强制禁用多卡策略(即使存在多张GPU也只用 device_id 指定的卡)
+  multi_gpu_enabled: true
+  # 显存闲时释放策略
+  # 服务空闲超过 idle_timeout_seconds 时, 自动卸载全部GPU模型权重并清空缓存,
+  # 最大化释放显存给其他进程; 下次评分任务到来时按需重新加载(有数秒~数十秒冷启动)
+  idle_release_enabled: true
+  # 空闲超时阈值(秒), 默认600=10分钟
+  idle_timeout_seconds: 600
 
 # 日志配置
 logging:
@@ -96,6 +128,13 @@ scoring:
     nisqa_loud: 1.0
     tcf: 5.0
     scoreq: 1.0
+    # DNSMOS-C / DNSMOSPro（按训练数据集区分的子指标，均为 1~5 区间无参考分）
+    dnsmosc_nisqa: 1.0
+    dnsmosc_bvcc: 1.0
+    dnsmosc_tencent: 1.0
+    dnsmospro_nisqa: 1.0
+    dnsmospro_bvcc: 1.0
+    dnsmospro_vcc2018: 1.0
 
 # 音频处理配置
 audio:
@@ -165,84 +204,3 @@ reference_matching:
     harmonic_separation: true
     # DTW增强: CMVN归一化+Delta特征+余弦距离
     robust_dtw: true
-
-# ASR语音识别评测配置
-asr:
-  # 默认算法
-  default_algorithm: "paraformer-large"
-  # GPU显存限制（MB），超出时不加载大模型
-  max_vram_per_model_mb: 8000
-  # LRU缓存大小（同时加载的大模型数量）
-  lru_cache_size: 3
-  # 支持的语言
-  languages:
-    - "zh"
-    - "en"
-    - "zh_en"
-  # 离线模式：仅从本地 models/ 目录加载，禁止联网下载（服务器部署必须开启）
-  offline: true
-  # Benchmark 并发评测算法数（1=串行，>1=并行；并行需要更大显存）
-  benchmark_workers: 1
-  # 单次转写超时（秒）
-  transcribe_timeout: 1800
-  # 单次转写最大重试次数
-  transcribe_max_retries: 2
-  # 批量转写超时（秒）
-  batch_timeout: 3600
-  # 批量转写最大重试次数
-  batch_max_retries: 1
-  # 结果中保留的逐条详情上限
-  per_utterance_limit: 20
-  # API Key配置（对外接口认证）
-  api_keys:
-    enabled: true
-    # 密钥列表（生产环境通过环境变量 AUDIOMOS_ASR_API_KEYS 注入，逗号分隔）
-    keys: []
-  # 算法配置
-  algorithms:
-    paraformer-large:
-      enabled: true
-      model_dir: "./models/asr/paraformer-large"
-      preload: true
-    sensevoice-small:
-      enabled: true
-      model_dir: "./models/asr/sensevoice-small"
-      preload: true
-    wenet-u2pp:
-      enabled: true
-      model_dir: "./models/asr/wenet-u2pp"
-      preload: true
-    whisper-large-v3-turbo:
-      enabled: true
-      model_dir: "./models/asr/whisper-large-v3-turbo"
-      preload: false
-    firered-asr2:
-      enabled: true
-      model_dir: "./models/asr/firered-asr2"
-      preload: false
-    qwen3-asr:
-      enabled: true
-      model_dir: "./models/asr/qwen3-asr"
-      preload: false
-    funasr-llm:
-      enabled: true
-      model_dir: "./models/asr/funasr-llm"
-      preload: false
-    step-audio-2-mini:
-      enabled: true
-      model_dir: "./models/asr/step-audio-2-mini"
-      preload: false
-    vibevoice-asr:
-      enabled: true
-      model_dir: "./models/asr/vibevoice-asr"
-      preload: false
-  # 数据集配置
-  datasets:
-    aishell1_test:
-      path: "./data/datasets/aishell1"
-    wenetspeech_test:
-      path: "./data/datasets/wenetspeech"
-    thchs30_test:
-      path: "./data/datasets/thchs30"
-    builtin:
-      path: "./data/datasets/asr_builtin"

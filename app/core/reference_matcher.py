@@ -41,6 +41,83 @@ sys.path.insert(0, _ALGORITHMS_DIR)
 logger = logging.getLogger('audiomos')
 
 
+def get_registered_ref_files(ref_dir: str,
+                             audio_type: Optional[str] = None) -> List[Tuple[str, str]]:
+    """返回已注册（在 .metadata.json 中）且磁盘上确实存在的参考音频列表。
+
+    以参考音频模块的注册记录为准：未通过上传接口注册、仅手动放入目录的文件
+    不参与 MOS 匹配/切分。
+
+    Args:
+        ref_dir: 参考音频目录路径
+        audio_type: 可选类型过滤（'speech'/'music'）。None=不过滤；
+            未标记类型的旧条目视为 speech（语音参考）。
+
+    Returns:
+        [(filename, absolute_path), ...]；metadata 缺失/为空或目录无效时返回空列表。
+    """
+    if not ref_dir or not os.path.isdir(ref_dir):
+        return []
+    metadata_file = os.path.join(ref_dir, ".metadata.json")
+    if not os.path.exists(metadata_file):
+        logger.warning(f"[参考匹配] 目录 {ref_dir} 无 .metadata.json，视为无可注册参考音频")
+        return []
+    try:
+        with open(metadata_file, 'r', encoding='utf-8') as f:
+            metadata = json.load(f)
+    except Exception as e:
+        logger.warning(f"[参考匹配] 加载元数据失败 {metadata_file}: {e}")
+        return []
+
+    audios = metadata.get("audios", {}) or {}
+    result: List[Tuple[str, str]] = []
+    skipped_type = 0
+    for info in audios.values():
+        filename = info.get("filename", "")
+        if not filename or not filename.lower().endswith(('.wav', '.mp3', '.flac')):
+            continue
+        # 类型过滤：旧条目无 audio_type 字段，视为 speech。
+        # 人声管线必须传 audio_type='speech'，否则音乐参考会被当作语音段
+        # 在人声录音中强行匹配切分（2026-11 实际发生过：加州旅馆）。
+        if audio_type is not None and info.get("audio_type", "speech") != audio_type:
+            skipped_type += 1
+            continue
+        fpath = os.path.join(ref_dir, filename)
+        if os.path.exists(fpath):
+            result.append((filename, os.path.abspath(fpath)))
+        else:
+            logger.warning(f"[参考匹配] 已注册但磁盘缺失: {fpath}")
+
+    suffix = f"（过滤类型 audio_type={audio_type}，跳过 {skipped_type} 个）" if audio_type else ""
+    logger.info(f"[参考匹配] 已注册参考音频 {len(result)} 个（目录 {ref_dir}）{suffix}")
+    return result
+
+
+def get_registered_ref_audio_types(ref_dir: str) -> Dict[str, str]:
+    """返回参考库中已注册音频的类型映射（绝对路径 → 'speech'/'music'）。
+
+    供指纹命中结果做类型过滤：如音乐解析层只接受 music 类型参考的命中。
+    未标记类型的旧条目视为 speech。
+    """
+    types: Dict[str, str] = {}
+    if not ref_dir or not os.path.isdir(ref_dir):
+        return types
+    metadata_file = os.path.join(ref_dir, ".metadata.json")
+    if not os.path.exists(metadata_file):
+        return types
+    try:
+        with open(metadata_file, 'r', encoding='utf-8') as f:
+            metadata = json.load(f)
+    except Exception:
+        return types
+    for info in (metadata.get("audios", {}) or {}).values():
+        filename = info.get("filename", "")
+        if filename:
+            types[os.path.abspath(os.path.join(ref_dir, filename))] = \
+                info.get("audio_type", "speech")
+    return types
+
+
 # ============================================================================
 # 配置参数
 # ============================================================================

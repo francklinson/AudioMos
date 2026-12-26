@@ -3,6 +3,7 @@
 提供统一的日志配置，优化格式化输出和可读性
 """
 import logging
+import os
 import sys
 import traceback
 from logging.handlers import RotatingFileHandler
@@ -21,23 +22,14 @@ class ColorFormatter(logging.Formatter):
         'CRITICAL': '\033[1;31m',  # 亮红
         'RESET': '\033[0m',
     }
-    # 特殊标记高亮
-    HIGHLIGHTS = {
-        '✅': '\033[32m',
-        '❌': '\033[31m',
-        '⚠️': '\033[33m',
-        '✓': '\033[32m',
-        '✗': '\033[31m',
-    }
 
     def format(self, record):
         # 先让父类处理消息
         s = super().format(record)
-        # 仅控制台添加颜色
-        if hasattr(record, '_console') and record._console:
-            color = self.COLORS.get(record.levelname, '')
-            if color:
-                s = f"{color}{s}{self.COLORS['RESET']}"
+        # 控制台按级别上色
+        color = self.COLORS.get(record.levelname, '')
+        if color:
+            s = f"{color}{s}{self.COLORS['RESET']}"
         return s
 
 
@@ -65,14 +57,16 @@ def setup_logging() -> logging.Logger:
         datefmt="%Y-%m-%d %H:%M:%S"
     )
 
-    # 更简洁的控制台格式
-    console_formatter = logging.Formatter(
+    # 控制台格式：用 ColorFormatter 着色（按 levelname 上色）
+    console_formatter = ColorFormatter(
         "%(asctime)s | %(levelname)-5s | %(message)s",
         datefmt="%H:%M:%S"
     )
 
     # 文件处理器 - audiomos.log（主日志文件）
-    log_dir = Path(settings.logging.file).parent
+    # 支持通过环境变量 AUDIOMOS_LOG_FILE 重定向日志文件（如权限受限目录）
+    _log_file = os.environ.get('AUDIOMOS_LOG_FILE', settings.logging.file)
+    log_dir = Path(_log_file).parent
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / "audiomos.log"
 
@@ -86,17 +80,10 @@ def setup_logging() -> logging.Logger:
     file_handler.setFormatter(file_formatter)
     logger.addHandler(file_handler)
 
-    # 控制台处理器 - 直接输出到stdout（不在DEBUG时才启用，始终启用）
+    # 控制台处理器 - 直接输出到stdout，启用 ColorFormatter 着色输出
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(logging.INFO if settings.logging.level.upper() != "DEBUG" else logging.DEBUG)
-    # 使用标准格式（不依赖自定义属性）包装颜色
-    original_format = console_handler.format
-
-    def _console_format(record):
-        record._console = True
-        return console_formatter.format(record)
-
-    console_handler.format = _console_format
+    console_handler.setFormatter(console_formatter)
     logger.addHandler(console_handler)
 
     logger.info(f"[日志配置] 日志系统初始化完成")

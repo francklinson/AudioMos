@@ -22,10 +22,33 @@ import numpy as np
 
 logger = logging.getLogger('audiomos')
 
+# DTW补缺段纳入切分/预检测结果的最低置信度。
+# 真实包含参考段的音频即使ASR失败、由DTW兜底，存在真实时间对齐时归一化距离
+# (norm_dist<1.0→conf≥0.7)也显著优于噪声的随机极小值(实测噪声norm≈1.14~1.19→conf=0.5)。
+# 低于此值的DTW补缺视为不可信，该文件/该段落入无参考计算分支。
+DTW_BACKFILL_MIN_CONFIDENCE = 0.7
+
+# 上下文感知降档门槛：ASR已匹配≥2段说明音频确实包含参考内容（拼接录音），
+# 此时低信噪比(如0dB风噪)下单段ASR文本被噪声打烂、DTW置信度掉到0.5的真实段
+# 可放宽门槛收编（实测2026-09-28风噪_snr0_降噪开ref_002即此情况，DTW给出
+# conf=0.50/norm=1.08被0.7门槛误杀）。配套位置一致性校验兜底：候选段必须
+# 落在已匹配段之间的空隙内且不重叠，噪声的随机假匹配（与真实段位置无序）
+# 会被此校验挡住。ASR匹配≤1段时维持严格门槛，噪声场景不受影响。
+DTW_BACKFILL_RELAXED_MIN_CONFIDENCE = 0.45
+DTW_BACKFILL_RELAXED_MIN_ASR_MATCHES = 2
+# 位置一致性校验容差：候选段与已匹配段允许的少量边界交叠（段间冗余/对齐误差）
+DTW_BACKFILL_POSITION_TOLERANCE_S = 1.0
+
 import importlib.util
 
 # 项目根目录
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# 本模块目录(app/core)，用于导入同目录的 reference_matcher
+_CORE_DIR = os.path.dirname(os.path.abspath(__file__))
+if _CORE_DIR not in sys.path:
+    sys.path.insert(0, _CORE_DIR)
+from reference_matcher import get_registered_ref_files
 
 # ============ 全局共享线程池（统一模块，消除多模块独立线程池的资源争用） ============
 _shared_executor = None
@@ -148,14 +171,10 @@ class LightweightPreEnhancer:
 
         if self.method == 'wiener':
             # 维纳滤波
-            # 估计信号功率
-            signal_power = np.maximum(power - noise_power, 0)
-            # 维纳增益: H = xi / (1 + xi), xi = signal_power / noise_power
-            # 使用decision-directed先验SNR估计
-            alpha_smooth = 0.98
+            # 维纳增益: H = xi / (1 + xi), xi = 先验SNR = signal_power / noise_power
+            # 后验SNR直接估计先验SNR（后验减1截断非负），增益限幅≤1避免放大
             snr_prior = np.maximum(power / (noise_power + 1e-10) - 1, 0)
             gain = snr_prior / (1 + snr_prior + 1e-10)
-            # 平滑增益（避免音乐噪声）
             gain = np.minimum(gain, 1.0)
             magnitude_enhanced = magnitude * gain
         else:
@@ -588,9 +607,9 @@ class EmbeddingMatcher:
                 sys.path.insert(0, os.path.join(_PROJECT_ROOT, 'app', 'algorithms', 'tcf'))
 
                 # 直接使用mos_calculator中已加载的模型
-                from calculator.mos_calculator import parallel_compute
-                if 'tcf' in parallel_compute.models:
-                    tcf_model = parallel_compute.models['tcf']
+                from calculator.mos_calculator import mos_compute
+                if 'tcf' in mos_compute.models:
+                    tcf_model = mos_compute.models['tcf']
                     if hasattr(tcf_model, '_get_pipeline'):
                         # 尝试使用已缓存的eres2net pipeline
                         try:
@@ -695,11 +714,8 @@ class EmbeddingMatcher:
             return
 
         from pathlib import Path
-        ref_path = Path(target_dir)
-        audio_files = sorted([
-            f for f in ref_path.iterdir()
-            if f.suffix.lower() in ['.wav', '.mp3', '.flac']
-        ])
+        # 仅已注册的参考音频参与
+        audio_files = [Path(p) for _, p in get_registered_ref_files(target_dir, audio_type='speech')]
 
         logger.info(f"[嵌入匹配] 计算{len(audio_files)}个参考音频的嵌入向量...")
         count = 0
@@ -854,14 +870,12 @@ class OptimizedMatcher:
         return self._ref_mfcc_cache[ref_name]
 
     def build_ref_cache(self, ref_dir: str = None):
-        """预加载所有参考音频到MFCC缓存"""
+        """预加载所有参考音频到MFCC缓存（仅已注册的参考音频）"""
         target = ref_dir or self.ref_dir
         if not target or not os.path.isdir(target):
             return
-        for fname in sorted(os.listdir(target)):
-            if fname.endswith(('.wav', '.mp3', '.flac')):
-                fpath = os.path.join(target, fname)
-                self._load_and_cache_ref(fname, fpath)
+        for fname, fpath in get_registered_ref_files(target, audio_type='speech'):
+            self._load_and_cache_ref(fname, fpath)
         logger.info(f"[MFCC缓存] 已缓存{len(self._ref_mfcc_cache)}个参考音频")
 
     def _estimate_snr_and_noise_floor(self, audio_path: str) -> Tuple[float, float]:
@@ -938,6 +952,67 @@ class OptimizedMatcher:
             self._wenet_matcher = False
             return False
 
+    def _get_ref_duration(self, ref_name: str) -> float:
+        """参考音频真实时长（秒），带缓存；失败返回0表示未知"""
+        if not hasattr(self, '_ref_dur_cache'):
+            self._ref_dur_cache = {}
+        if ref_name not in self._ref_dur_cache:
+            try:
+                import librosa
+                path = os.path.join(self.ref_dir, ref_name)
+                self._ref_dur_cache[ref_name] = librosa.get_duration(path=path)
+            except Exception:
+                self._ref_dur_cache[ref_name] = 0.0
+        return self._ref_dur_cache[ref_name]
+
+    def _backfill_position_ok(self, candidate: Dict,
+                              matched: Dict[str, Dict]) -> bool:
+        """
+        DTW降档补缺候选的位置一致性校验
+
+        真实拼接录音中，缺失段的DTW候选位置必然落在已匹配段之间的时间空隙内
+        （允许少量边界容差）；噪声的随机假匹配位置与已匹配段无序，大概率重叠。
+        段占用时长按参考音频真实时长计算（切分阶段等长对齐切分即此长度），
+        不用ASR报告的duration——其chars边界在高噪声下会膨胀，实测可将
+        ref_001的11.4s高估到14.2s，导致紧随其后的真实候选被误判重叠。
+
+        Args:
+            candidate: DTW候选匹配 {"ref_name", "offset_in_test", ...}
+            matched: 已确认的匹配 {"ref_name": segment_dict, ...}
+
+        Returns:
+            True=位置合理可收编；False=与已匹配段重叠，拒绝
+        """
+        try:
+            if not matched:
+                # 没有已匹配段可参照，无重叠可判（正常不会走到，防御分支）
+                return True
+            cand_start = candidate.get("offset_in_test", 0.0)
+            cand_dur = (self._get_ref_duration(candidate.get("ref_name", ""))
+                        or candidate.get("duration")
+                        or max((m.get("duration") or 0.0)
+                               for m in matched.values()) or 11.0)
+            cand_end = cand_start + cand_dur
+            tol = DTW_BACKFILL_POSITION_TOLERANCE_S
+
+            for m in matched.values():
+                m_start = m.get("offset_in_test", 0.0)
+                m_dur = (self._get_ref_duration(m.get("ref_name", ""))
+                         or m.get("duration") or cand_dur)
+                m_end = m_start + m_dur
+                # 重叠判定：扣除容差后的实际交叠长度
+                overlap = min(cand_end, m_end) - max(cand_start, m_start)
+                if overlap > tol:
+                    logger.debug(f"[位置校验] 候选[{cand_start:.1f}~{cand_end:.1f}]与"
+                                 f"{m.get('ref_name')}[{m_start:.1f}~{m_end:.1f}]"
+                                 f"重叠{overlap:.1f}s > 容差{tol}s")
+                    return False
+            return True
+        except Exception as e:
+            # 校验本身异常时保守拒绝（维持原0.7门槛行为）
+            logger.warning(f"[获取段匹配] 位置一致性校验异常，保守拒绝: {e}")
+            return False
+
     def get_all_segment_matches(self, test_audio_path: str) -> List[Dict]:
         """
         获取测试音频中所有参考段的匹配信息（用于预检测+切分阶段）
@@ -953,12 +1028,11 @@ class OptimizedMatcher:
             [{"ref_id", "ref_file", "ref_name", "offset_in_test",
               "confidence", "method", "wer"(optional), ...}]
         """
-        # 所有期望的参考段名称
+        # 所有期望的参考段名称（仅已注册的参考音频）
         expected_refs = set()
         if self.ref_dir and os.path.isdir(self.ref_dir):
-            for fname in os.listdir(self.ref_dir):
-                if fname.endswith(('.wav', '.mp3', '.flac')):
-                    expected_refs.add(fname)
+            expected_refs = {fname for fname, _ in
+                get_registered_ref_files(self.ref_dir, audio_type='speech')}
 
         # ----- 第1轮: WeNet语义匹配 -----
         asr_segments = []
@@ -993,10 +1067,43 @@ class OptimizedMatcher:
             logger.info(f"[获取段匹配] ASR匹配全部{len(expected_refs)}个段")
             return list(asr_map.values())
 
+        # ----- 第1.5轮: ASR低阈值重对齐（针对主轮未找到的段）-----
+        # 强噪声下真实段的对齐置信度常在0.15阈值附近随机波动被主轮过滤，
+        # 但其文本DTW对齐位置（字符时间戳）依然准确（偏差<0.1s，远优于
+        # 声学DTW的~2s帧级误差）。先用低阈值(0.05)重对齐找回，位置由
+        # 占位校验保证不与已匹配段重叠；找不回的段再走DTW声学补缺。
+        if missing and self._wenet_available and self._wenet_matcher:
+            try:
+                occupied = [(s["char_start"], s["char_end"])
+                            for s in asr_segments
+                            if s.get("char_start", -1) >= 0]
+                rematched = self._wenet_matcher.rematch_missing_refs(
+                    test_audio_path, sorted(missing), occupied)
+                for m in rematched:
+                    asr_map[m.ref_name] = {
+                        "ref_id": m.ref_name,
+                        "ref_file": m.ref_file,
+                        "ref_name": m.ref_name,
+                        "offset_in_test": m.offset,
+                        "confidence": m.confidence,
+                        "method": m.method,
+                        "snr": asr_result.get("snr", 0.0) if asr_result else 0.0,
+                        "duration": m.duration,
+                        "wer": m.wer,
+                        "wcorr": m.wcorr,
+                        "n_chars": m.n_chars,
+                    }
+                    missing.discard(m.ref_name)
+            except Exception as e:
+                logger.debug(f"[获取段匹配] ASR重对齐失败: {e}")
+        if not missing and asr_map:
+            logger.info(f"[获取段匹配] ASR重对齐后匹配全部{len(expected_refs)}个段")
+            return list(asr_map.values())
+
         # ----- 第2轮: DTW补缺（针对ASR未找到的段）-----
         if missing:
-            logger.info(f"[获取段匹配] ASR匹配{len(asr_found)}/{len(expected_refs)}个段, "
-                        f"DTW补缺{len(missing)}个: {missing}")
+            logger.info(f"[获取段匹配] ASR匹配{len(asr_found)}/{len(expected_refs)}个段"
+                        f"（重对齐后仍缺{len(missing)}个）, DTW补缺: {missing}")
 
         # 全范围DTW扫描
         snr = 0.0
@@ -1006,13 +1113,44 @@ class OptimizedMatcher:
             pass
         dtw_results = self._full_range_dtw_sweep(test_audio_path, snr)
 
-        # 从DTW结果中取缺失段
+        # 从DTW结果中取缺失段（低于置信度门槛的补缺视为不可信，拒绝收编，
+        # 否则纯噪声等不含参考内容的音频也会被随机极小值假匹配切分）
+        # 上下文感知降档：ASR已匹配段数足够多时说明是真实拼接录音，此时
+        # 低置信度候选可通过位置一致性校验（落在已匹配段之间的空隙且不重叠）
+        # 以放宽门槛收编，防止0dB强噪声下ASR单段失效导致整段丢失。
+        # 重对齐收编的段同样计入（同为确认音频含参考内容的证据）。
+        asr_matched_total = len(asr_found) + sum(
+            1 for v in asr_map.values()
+            if v.get("method") == "asr_text_dtw_relaxed")
+        relaxed = asr_matched_total >= DTW_BACKFILL_RELAXED_MIN_ASR_MATCHES
+        min_conf = (DTW_BACKFILL_RELAXED_MIN_CONFIDENCE if relaxed
+                    else DTW_BACKFILL_MIN_CONFIDENCE)
+        if relaxed and missing:
+            logger.info(f"[获取段匹配] ASR已匹配{asr_matched_total}段，"
+                        f"DTW补缺门槛降档: {min_conf}（需通过位置一致性校验）")
         for d in dtw_results:
             rn = d.get("ref_name", "")
-            if rn in missing:
-                d["method"] = d.get("method", "full_range_dtw")
-                asr_map[rn] = d
-                logger.info(f"[获取段匹配] DTW补缺: {rn} @ {d.get('offset_in_test', 0):.2f}s")
+            if rn not in missing:
+                continue
+            conf = d.get("confidence", 0.0)
+            if conf < min_conf:
+                logger.warning(f"[获取段匹配] DTW补缺置信度不足，拒绝: {rn} @ "
+                               f"{d.get('offset_in_test', 0):.2f}s, conf={conf:.2f} "
+                               f"< {min_conf}")
+                continue
+            if relaxed and conf < DTW_BACKFILL_MIN_CONFIDENCE:
+                # 降档收编的候选必须通过位置一致性校验：
+                # 其时间范围不能与任何已匹配段重叠（扣除容差）
+                if not self._backfill_position_ok(d, asr_map):
+                    logger.warning(f"[获取段匹配] DTW补缺位置一致性校验失败，拒绝: "
+                                   f"{rn} @ {d.get('offset_in_test', 0):.2f}s, "
+                                   f"conf={conf:.2f}（与已匹配段重叠或越界）")
+                    continue
+                d["relaxed_backfill"] = True
+            d["method"] = d.get("method", "full_range_dtw")
+            asr_map[rn] = d
+            logger.info(f"[获取段匹配] DTW补缺: {rn} @ {d.get('offset_in_test', 0):.2f}s"
+                        f"{f' (降档conf={conf:.2f})' if d.get('relaxed_backfill') else ''}")
 
         # ----- 合并结果 -----
         final = list(asr_map.values())
@@ -1042,12 +1180,8 @@ class OptimizedMatcher:
         if not self.ref_dir or not os.path.isdir(self.ref_dir):
             return []
 
-        # 扫描参考音频目录
-        ref_entries = []
-        for fname in sorted(os.listdir(self.ref_dir)):
-            if fname.endswith(('.wav', '.mp3', '.flac')):
-                fpath = os.path.join(self.ref_dir, fname)
-                ref_entries.append((fname, fpath))
+        # 扫描参考音频目录（仅已注册的参考音频）
+        ref_entries = get_registered_ref_files(self.ref_dir, audio_type='speech')
 
         if not ref_entries:
             return []
@@ -1318,7 +1452,7 @@ class OptimizedMatcher:
             ref_samples = len(ref_audio)
 
         # 按DTW offset切出段
-        cut_start = int(dtw_offset * sr)
+        cut_start = max(0, int(dtw_offset * sr))
         cut_end = min(len(test_audio), cut_start + ref_samples)
         segment = test_audio[cut_start:cut_end]
 
@@ -1386,8 +1520,8 @@ class OptimizedMatcher:
             logger.debug(f"[HPSS对齐] 质量过低({quality:.4f})，跳过修正")
             corrected_offset = dtw_offset
 
-        # 验证：用修正后offset重新切分，检测残留lag
-        ncs = int(corrected_offset * sr)
+        # 验证：用修正后offset重新切分，检测残留lag（钳非负，防负索引切片）
+        ncs = max(0, int(corrected_offset * sr))
         nce = min(len(test_audio), ncs + ref_samples)
         new_seg = test_audio[ncs:nce]
         if len(new_seg) < ref_samples:
@@ -1546,15 +1680,13 @@ def cut_all_audio_files_with_optimized_matcher(
     os.makedirs(output_dir, exist_ok=True)
     output_file_list = []
 
-    # 扫描参考音频目录
+    # 扫描参考音频目录（仅已注册的参考音频）
     ref_files = []
     if ref_dir and os.path.isdir(ref_dir):
-        for fname in sorted(os.listdir(ref_dir)):
-            if fname.endswith(('.wav', '.mp3', '.flac')):
-                ref_files.append((fname, os.path.join(ref_dir, fname)))
+        ref_files = get_registered_ref_files(ref_dir, audio_type='speech')
 
     logger.info(f"[优化切分] 共{len(input_file_list)}个测试文件，"
-                f"{len(ref_files)}个参考音频")
+                f"{len(ref_files)}个参考音频（仅已注册）")
 
     # ─── 复用预检测阶段已建好的OptimizedMatcher（含MFCC缓存） ───
     if opt_matcher is not None:
@@ -1632,8 +1764,10 @@ def cut_all_audio_files_with_optimized_matcher(
                 ref_harmonic=ref_harm, ref_samples=ref_nsamples,
                 test_snr=test_snr
             )
-            # 切分
-            cs = int(final_offset * sr_test)
+            # 切分（offset 钳到非负：HPSS 精对齐可能给出小负值如 -0.06s，
+            # 负索引会被 Python 切片解释为从数组尾部倒数，切出空数组，
+            # pad 后变 12s 全零静音 → PESQ 收到全零信号报 NaN（2026-11-11 修复））
+            cs = max(0, int(final_offset * sr_test))
             ce = min(len(y_test), cs + ref_nsamples)
             seg = y_test[cs:ce]
             if len(seg) < ref_nsamples:

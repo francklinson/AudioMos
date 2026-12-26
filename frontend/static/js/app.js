@@ -9,6 +9,7 @@ const qsa = (s, c) => (c || document).querySelectorAll(s);
 const MOS_PAGE_SIZE = 10;           // 每页条数
 let _mosAllTasks = [];              // 全量任务（最新在前）
 let _mosPage = 1;                   // 当前页码
+let _mosPrevTaskIds = null;         // 上一轮轮询的任务ID集合（用于检测新任务）
 
 function formatTime(t) {
   if (!t || isNaN(t)) return '00:00';
@@ -30,6 +31,15 @@ function formatDate(ts) {
   if (!ts) return '-';
   const d = new Date(ts);
   return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/** 把秒数格式化为人类可读时长，如 1m 23s / 45s / 2.1s */
+function formatDuration(sec) {
+  if (sec == null || isNaN(sec)) return '-';
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
 }
 
 function statusBadge(status) {
@@ -63,9 +73,11 @@ function showToast(msg, type = 'info') {
 }
 
 // ======================== API ========================
-function getToken() { return localStorage.getItem('token'); }
-function setToken(t) { localStorage.setItem('token', t); }
-function clearToken() { localStorage.removeItem('token'); }
+// token 存取用 try/catch 容错：浏览器隐私/追踪保护可能拦截 localStorage，
+// 拦截时返回 null（用户需重新登录），不抛异常、不中断流程。
+function getToken() { try { return localStorage.getItem('token'); } catch (_) { return null; } }
+function setToken(t) { try { localStorage.setItem('token', t); } catch (_) {} }
+function clearToken() { try { localStorage.removeItem('token'); } catch (_) {} }
 
 function getAuthHeaders() {
   const t = getToken();
@@ -103,7 +115,68 @@ async function api(path, opts = {}) {
 
 function apiUrl(path) { return path; }
 
+// ======================== 音频令牌（短时效，避免登录 JWT 进 URL） ========================
+// wavesurfer/<audio> 无法设请求头，需把令牌以 ?token= 嵌入 URL。直接用登录 JWT 会经
+// 访问日志/Referer/历史记录泄露长效凭证，故先用登录 JWT 调 /auth/audio-token 换取
+// 30 秒过期的 scope=audio 受限令牌，再拼入 URL。带本地缓存与到期前刷新。
+let _audioToken = null;
+let _audioTokenExp = 0;
+let _audioTokenReq = null;
+async function getAudioToken() {
+  const now = Date.now();
+  // 余 5 秒缓冲，避免拼入 URL 时刚好过期
+  if (_audioToken && now < _audioTokenExp - 5000) return _audioToken;
+  // 单飞：同一时刻多个播放器并发渲染只发一次换 token 请求，避免请求风暴
+  if (!_audioTokenReq) {
+    _audioTokenReq = (async () => {
+      try {
+        const data = await api(apiUrl('/api/auth/audio-token'));
+        _audioToken = data.token;
+        _audioTokenExp = Date.now() + (data.expires_in || 30) * 1000;
+      } finally {
+        _audioTokenReq = null;
+      }
+    })();
+  }
+  await _audioTokenReq;
+  return _audioToken;
+}
+async function withAudioTokenUrl(path) {
+  const tok = await getAudioToken();
+  const sep = path.includes('?') ? '&' : '?';
+  return `${path}${sep}token=${encodeURIComponent(tok || '')}`;
+}
+
 // ======================== 认证 ========================
+// CAS 启用时登录页文案切换；非管理员隐藏管理操作按钮（admin-only）
+let _authModeLoaded = false;
+
+async function loadAuthConfig() {
+  if (_authModeLoaded) return;
+  try {
+    const cfg = await fetch(apiUrl('/api/auth/config')).then(r => r.ok ? r.json() : null);
+    if (!cfg) return;
+    const casEnabled = !!cfg.cas_enabled;
+    const subtitle = $('login-subtitle');
+    const footer = $('login-footer-text');
+    if (casEnabled) {
+      if (subtitle) subtitle.textContent = '请使用 TP-LINK 内网账号登录';
+      if (footer) footer.textContent = '使用公司 CAS 账号（邮箱前缀）登录';
+      const userInput = $('username-input');
+      if (userInput) userInput.placeholder = 'CAS 账号（邮箱前缀）';
+    }
+    _authModeLoaded = true;
+  } catch (_) { /* 免认证接口失败时不阻塞登录 */ }
+}
+
+function applyAdminVisibility(isAdmin) {
+  state.user = state.user || {};
+  state.user.is_admin = isAdmin;
+  document.querySelectorAll('.admin-only').forEach(el => {
+    el.classList.toggle('d-none', !isAdmin);
+  });
+}
+
 function showApp(show) {
   // 隐藏加载状态
   const loading = $('loading-section');
@@ -144,8 +217,12 @@ function checkAuth() {
     api(apiUrl('/api/auth/me')).then(user => {
       clearTimeout(fallbackTimer);
       state.user = user;
-      $('user-display').textContent = user.username;
+      $('user-display').textContent = user.display_name || user.username;
+      applyAdminVisibility(!!user.is_admin);
       loadAllData();
+      // 主观评测：登录态确认后同步子视图，修复首屏未登录残留「未授权」、
+      // 登录后仍显示旧错误提示的问题（用户此前须手动刷新才恢复）
+      if (window.subjOnAuthChange) window.subjOnAuthChange(user);
     }).catch((err) => {
       clearTimeout(fallbackTimer);
       // 区分认证错误和网络错误
@@ -233,34 +310,32 @@ const state = {
     'done': '处理完成',
   },
   mosStepOrder: ['uploading', 'matching', 'splitting', 'computing', 'generating', 'done'],
-  restorationWsConnections: {},   // { taskId: WebSocket }
-  restorationStepNames: {
-    'queued': '排队等待',
-    'loading': '加载模型',
-    'reading': '读取音频',
-    'processing': '执行修复',
-    'saving': '保存结果',
-    'done': '处理完成',
-  },
-  restorationStepOrder: ['queued', 'loading', 'reading', 'processing', 'saving', 'done'],
   _pollInterval: 5000,        // 默认轮询间隔
 };
 
 // ======================== 页面初始化数据加载 ========================
 function loadAllData() {
   loadMosTasks();
-  loadRestorationAlgorithms();
-  loadRestorationTasks();
-  loadAsrAlgorithms();
-  loadAsrDatasets();
+  loadRefAudioList();
+  // 主观评测列表：认证成功后补载。修复打开页面时 token 过期→首次加载 401
+  // 导致"实验管理"列表空白、且登录后不会自动重载的问题。
+  if (window.subjRefresh) window.subjRefresh();
 }
 
 // ==================== MOS 评分 ====================
 let mosFiles = [];
-let mosMetrics = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos'];
-const MOS_ALL_METRICS = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos'];
+const _DNSMOSC_PRO_KEYS = ['dnsmosc_nisqa', 'dnsmosc_bvcc', 'dnsmosc_tencent', 'dnsmospro_nisqa', 'dnsmospro_bvcc', 'dnsmospro_vcc2018'];
+// 默认只勾 dnsmospro_bvcc（拾音器实验补测 |r|=0.833，全场第二强单指标）；
+// 其余 5 个子指标 |r| 0.37~0.61 低于现有默认集中位数，横向对比场景手动勾选。
+const _DNSMOSC_PRO_DEFAULT = ['dnsmospro_bvcc'];
+let mosMetrics = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos', ..._DNSMOSC_PRO_DEFAULT];
+const MOS_ALL_METRICS = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos', 'snr_metrics', ..._DNSMOSC_PRO_KEYS];
 const MOS_REF_METRICS = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf'];
-const MOS_DEFAULT_METRICS = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos'];
+const MOS_DEFAULT_METRICS = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos', ..._DNSMOSC_PRO_DEFAULT];
+// 音乐质量指标
+const MUSIC_ALL_METRICS = ['visqol', 'peaq', 'mf0', 'ab_pq', 'ab_cu', 'peaq_adv', 'songeval', 'band', 'note'];
+const MUSIC_DEFAULT_METRICS = ['visqol', 'peaq', 'mf0', 'ab_pq'];
+let mosAudioType = 'voice';
 
 function initMosPage() {
   // 上传区域（文件 input 用 absolute 覆盖层，直接点它即可打开选择器，不加额外 click 防止冲突）
@@ -286,10 +361,26 @@ function initMosPage() {
   qsa('.mos-metric').forEach(cb => cb.addEventListener('change', updateMosMetrics));
   $('mos-select-all').addEventListener('click', () => { qsa('.mos-metric').forEach(c => c.checked = true); updateMosMetrics(); });
   $('mos-deselect-all').addEventListener('click', () => { qsa('.mos-metric').forEach(c => c.checked = false); updateMosMetrics(); });
+  // 页面加载即同步一次摘要徽章/计数（HTML 里的 badge 初始 class 是硬编码的全高亮，
+  // 与收敛后的默认勾选集不一致——此前默认=全量时恰好掩盖了这个问题）
+  updateMosMetrics();
   $('mos-reset-default').addEventListener('click', () => {
-    qsa('.mos-metric').forEach(c => c.checked = MOS_DEFAULT_METRICS.includes(c.value));
+    const defaults = mosAudioType === 'music' ? MUSIC_DEFAULT_METRICS : MOS_DEFAULT_METRICS;
+    qsa('.mos-metric').forEach(c => c.checked = defaults.includes(c.value));
     updateMosMetrics();
   });
+
+  // 音频类型切换：人声 ↔ 音乐（互斥显示指标组）
+  qsa('input[name="mos-audio-type"]').forEach(radio => radio.addEventListener('change', () => {
+    mosAudioType = radio.value;
+    const isMusic = mosAudioType === 'music';
+    $('mos-music-group').classList.toggle('d-none', !isMusic);
+    $('mos-voice-groups').classList.toggle('d-none', isMusic);
+    // 切换到对应类型的默认勾选
+    const defaults = isMusic ? MUSIC_DEFAULT_METRICS : MOS_DEFAULT_METRICS;
+    qsa('.mos-metric').forEach(c => c.checked = defaults.includes(c.value));
+    updateMosMetrics();
+  }));
 
   $('mos-submit-btn').addEventListener('click', uploadMosFiles);
 }
@@ -303,13 +394,25 @@ function handleMosFiles(files) {
 
 function updateMosMetrics() {
   mosMetrics = [];
-  qsa('.mos-metric:checked').forEach(cb => mosMetrics.push(cb.value));
+  // 只收集当前音频类型可见的指标（音乐/人声互斥）
+  const scope = mosAudioType === 'music' ? '#mos-music-group ' : '#mos-voice-groups ';
+  qsa(scope + '.mos-metric:checked').forEach(cb => mosMetrics.push(cb.value));
   // 更新标签显示
   qsa('#mos-metrics-summary .badge').forEach(b => {
     const m = b.dataset.metric;
     b.classList.toggle('bg-primary', mosMetrics.includes(m));
     b.classList.toggle('bg-secondary', !mosMetrics.includes(m));
   });
+  // 更新分组卡片右侧已选计数
+  const refKeys = MOS_REF_METRICS;
+  const norefKeys = MOS_ALL_METRICS.filter(k => !refKeys.includes(k));
+  const refChecked = refKeys.filter(k => mosMetrics.includes(k)).length;
+  const norefChecked = norefKeys.filter(k => mosMetrics.includes(k)).length;
+  const refBadge = $('mos-ref-count'); if (refBadge) refBadge.textContent = `${refChecked}/${refKeys.length}`;
+  const norefBadge = $('mos-noref-count'); if (norefBadge) norefBadge.textContent = `${norefChecked}/${norefKeys.length}`;
+  // 有参考指标被勾选时，摘要区常驻提示（用户可能未展开配置面板）
+  const refHint = $('mos-ref-hint');
+  if (refHint) refHint.classList.toggle('d-none', refChecked === 0);
   updateMosSubmitBtn();
 }
 
@@ -338,6 +441,7 @@ async function uploadMosFiles() {
     const fd = new FormData();
     mosFiles.forEach(f => fd.append('files', f));
     if (mosMetrics.length > 0) fd.append('metrics', JSON.stringify(mosMetrics));
+    fd.append('audio_type', mosAudioType);
     const uploadResult = await api(apiUrl('/api/mos/upload'), { method: 'POST', formData: true, body: fd });
     const taskId = uploadResult.task_id;
     if (!taskId) throw new Error('后端未返回任务ID');
@@ -384,16 +488,37 @@ function _buildMosTaskHtml(t) {
   const msg = t.message || '';
   const stepMatch = msg.match(/^\[(\w+)\](.+)/);
   const stepDesc = stepMatch ? stepMatch[2].trim() : msg;
+
+  // 丰富信息：耗时 / 指标 / 综合得分摘要
+  const durationStr = formatDuration(t.duration_seconds);
+  const metricNames = Array.isArray(t.metric_names) ? t.metric_names : [];
+  const metricStr = metricNames.length ? `${metricNames.length}项: ${metricNames.join('、')}` : '';
+  const sc = t.score_summary;
+  const scoreStr = sc ? `均分 ${sc.avg}（${sc.min}~${sc.max}，${sc.count}文件）` : '';
+
+  const metaParts = [`创建: ${formatDate(t.created_at || t.create_time)}`];
+  if (t.duration_seconds != null) metaParts.push(`耗时: ${durationStr}`);
+  if (metricStr) metaParts.push(metricStr);
+  // 参考匹配情况：未检索到参考的文件自动走无参考计算
+  const rms = t.ref_match_summary;
+  if (rms) {
+    metaParts.push(rms.unmatched > 0
+      ? `参考匹配: ${rms.matched}/${rms.matched + rms.unmatched}`
+      : '参考匹配: 全部命中');
+  }
+
   return `<div class="task-item" id="mos-task-${t.task_id}">
     <div class="task-header">
       <div class="task-info">
         <div class="task-title">
           <span class="task-file-count badge bg-secondary me-1">${fileCount}个文件</span>
+          ${t.audio_type === 'music' ? '<span class="badge bg-info-subtle text-info-emphasis border border-info me-1"><i class="bi bi-music-note-beamed"></i> 音乐</span>' : ''}
           <span class="task-file">${_escapeHtml(fileSummary)}</span>
         </div>
         <div class="task-meta text-muted small">
-          创建: ${formatDate(t.created_at || t.create_time)}
+          ${metaParts.join(' · ')}
         </div>
+        ${scoreStr ? `<div class="task-score small"><span class="badge bg-success-subtle text-success-emphasis">综合得分 ${scoreStr}</span></div>` : ''}
       </div>
       <div class="task-actions">
         ${statusBadge(status)}
@@ -548,29 +673,55 @@ function renderMosTasks(tasks) {
   const existingIds = new Set();
   const taskContainer = $('mos-task-container');
 
+  // 增量更新只针对当前页：历史上"不在 DOM 的任务一律插到顶部"会把
+  // 其它页的老任务反复插进来，下一轮顺序校验又全量重渲，
+  // 造成列表（尤其顶部任务）周期性上下跳动。
+  const totalPages = Math.ceil(_mosAllTasks.length / MOS_PAGE_SIZE) || 1;
+  if (_mosPage > totalPages) _mosPage = totalPages;
+  if (_mosPage < 1) _mosPage = 1;
+  const pageStart = (_mosPage - 1) * MOS_PAGE_SIZE;
+  const pageTasks = _mosAllTasks.slice(pageStart, pageStart + MOS_PAGE_SIZE);
+  const pageTaskIds = new Set(pageTasks.map(t => t.task_id));
+
+  // 校验当前 DOM 顺序是否与当前页排序结果一致；
+  // 不一致（如后端顺序变化、历史数据乱序）则退回全量重渲，保证最新在前。
+  const currentIds = Array.from(
+    container.querySelectorAll('.task-item[id^="mos-task-"]')
+  ).map(el => el.id.replace('mos-task-', ''));
+  const expectedIds = pageTasks.map(t => t.task_id);
+  const orderMismatch = currentIds.length === expectedIds.length
+    && currentIds.some((id, i) => id !== expectedIds[i]);
+  if (orderMismatch) {
+    _renderCurrentPage();
+    return;
+  }
+
   _mosAllTasks.forEach(t => {
     existingIds.add(t.task_id);
     const el = $(`mos-task-${t.task_id}`);
     if (el) {
       _updateMosTaskElement(el, t);
-    } else {
-      // 新任务 → 插入到列表顶部
+    } else if (pageTaskIds.has(t.task_id)) {
+      // 新任务且属于当前页 → 插入到列表顶部
       (taskContainer || container).insertAdjacentHTML('afterbegin', _buildMosTaskHtml(t));
       if (_isActiveTask(t)) connectMosWs(t.task_id);
     }
   });
 
-  // 移除已删除的任务
+  // 移除已删除的任务、以及已翻出当前页的冗余卡片
   container.querySelectorAll('.task-item[id^="mos-task-"]').forEach(el => {
     const id = el.id.replace('mos-task-', '');
-    if (!existingIds.has(id)) {
+    if (!existingIds.has(id) || !pageTaskIds.has(id)) {
       disconnectMosWs(id);
       el.remove();
     }
   });
 
-  // 翻页到第一页展示最新任务
-  if (_mosPage !== 1) {
+  // 仅当出现新任务时才跳回第一页展示；普通轮询不得打断用户翻页浏览
+  const prevIds = _mosPrevTaskIds || new Set();
+  const hasNewTask = _mosAllTasks.some(t => !prevIds.has(t.task_id));
+  _mosPrevTaskIds = new Set(_mosAllTasks.map(t => t.task_id));
+  if (hasNewTask && _mosPage !== 1) {
     _mosPage = 1;
     _renderCurrentPage();
   } else {
@@ -704,7 +855,9 @@ function connectMosWs(taskId) {
   if (state.mosWsConnections[taskId]) return;
   try {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/api/mos/ws/${taskId}`;
+    // WS 现要求 ?token= 携带登录 JWT（2026-11-21 评审修复 P1-9）
+    const _jwt = localStorage.getItem('token');
+    const wsUrl = `${protocol}//${window.location.host}/api/mos/ws/${taskId}?token=${encodeURIComponent(_jwt || '')}`;
     const ws = new WebSocket(wsUrl);
     state.mosWsConnections[taskId] = ws;
 
@@ -734,8 +887,9 @@ function connectMosWs(taskId) {
     ws.onerror = () => { disconnectMosWs(taskId); };
     ws.onclose = () => { disconnectMosWs(taskId); };
 
-    // 5秒后自动断开（防止残留连接）
-    setTimeout(() => {
+    // 5分钟后自动断开（防止残留连接），并在提前断开时清理该定时器
+    state.mosWsTimers = state.mosWsTimers || {};
+    state.mosWsTimers[taskId] = setTimeout(() => {
       if (state.mosWsConnections[taskId]) {
         disconnectMosWs(taskId);
       }
@@ -746,6 +900,10 @@ function connectMosWs(taskId) {
 }
 
 function disconnectMosWs(taskId) {
+  if (state.mosWsTimers && state.mosWsTimers[taskId]) {
+    clearTimeout(state.mosWsTimers[taskId]);
+    delete state.mosWsTimers[taskId];
+  }
   if (state.mosWsConnections[taskId]) {
     try {
       state.mosWsConnections[taskId].close();
@@ -805,10 +963,10 @@ function updateMosStats(tasks) {
   });
 }
 
-/** 获取MOS结果音频试听URL */
-function getMosAudioUrl(taskId, filename) {
-  const token = getToken();
-  return `/api/mos/audio/${taskId}/${encodeURIComponent(filename)}?token=${encodeURIComponent(token || '')}`;
+/** 获取MOS结果音频试听URL（用短时效音频令牌，避免登录 JWT 进 URL） */
+function getMosAudioUrl(taskId, filename, audioToken) {
+  const tok = audioToken || '';
+  return `/api/mos/audio/${taskId}/${encodeURIComponent(filename)}?token=${encodeURIComponent(tok)}`;
 }
 
 /** 按文件名中的数字自然排序 */
@@ -821,6 +979,52 @@ function sortByFileNameNumeric(arr, key = '文件名') {
     if (numA !== numB) return numA - numB;
     return nameA.localeCompare(nameB);
   });
+}
+
+// ── SNR 成分分析列的显示名与解读（docs/snr_scoring_deploy_plan_v2.md）──
+// 表头显示中文名；数值 hover 显示档位解读；文本归因列直接展示。
+const SNR_COL_INFO = {
+  'noise_floor_snr': {
+    label: '噪底SNR(dB)',
+    tip: v => v == null ? '未计算（信息量不足或8391不可用）'
+      : v > 25 ? `${v.toFixed(1)} dB 优秀：底噪几乎不可闻`
+      : v > 15 ? `${v.toFixed(1)} dB 正常：室内风扇/空调背景水平`
+      : v > 8  ? `${v.toFixed(1)} dB 偏吵：明显底噪，设备风扇贴近级别`
+      : `${v.toFixed(1)} dB 很差：持续嗡鸣/电流声级别`
+  },
+  'speech_ratio': {
+    label: '语音帧占比',
+    tip: v => v == null ? '未计算'
+      : v >= 0.3 ? `${(v*100).toFixed(0)}% 语音占比正常，噪底分可信`
+      : `${(v*100).toFixed(0)}% 语音太少，噪底分不可信，只看人声残留列`
+  },
+  'vocals_resid_snr': {
+    label: '人声残留SNR(dB)',
+    tip: v => v == null ? '未计算（时长<0.5s或分离失败）'
+      : v > 30 ? `${v.toFixed(1)} dB 已达分离误差天花板，视作干净`
+      : v > 15 ? `${v.toFixed(1)} dB 有可感知背景成分，人声仍主导`
+      : v > 5  ? `${v.toFixed(1)} dB 显著污染：背景与人声能量差在10倍以内`
+      : `${v.toFixed(1)} dB 严重：接近一半能量不是主说话人`
+  },
+  'vocals_resid_snr_p10': {
+    label: '残留SNR最差1s窗(dB)',
+    tip: v => v == null ? '音频过短，无窗级统计'
+      : `${v.toFixed(1)} dB 最差1秒窗口（整段分与其差值>8dB说明污染集中在局部时段）`
+  },
+  'resid_energy_share': {
+    label: '残差能量占比(%)',
+    tip: v => v == null ? '未计算'
+      : `${v.toFixed(2)}% 混音中非主说话人能量占比（线性量纲，适合跨文件直观比较）`
+  },
+  'residual_attribution': {
+    label: '残差归因',
+    tip: v => v == null ? '未计算'
+      : `残差成分：${v}。低人声残留分时先看此列——音乐=BGM污染；人声=重叠说话（未必是质量问题）；噪声/电流声=环境底噪；其他=降噪残留`
+  },
+};
+// SNR 列不进 0-5 红绿色阶（dB 语义不同），有值时用浅蓝底色与 MOS 列区分
+function snrCellStyle(v) {
+  return typeof v === 'number' ? 'background:#eff6ff;' : '';
 }
 
 async function showMosResult(taskId) {
@@ -836,40 +1040,282 @@ async function showMosResult(taskId) {
       return;
     }
 
-    // 按文件名数字排序
-    const sorted = sortByFileNameNumeric(results);
     const cols = data.columns || Object.keys(results[0]);
-
-    // 构建横表：每行一个文件，每列一个指标
     const filenameKey = cols.includes('文件名') ? '文件名' : 'file';
     const metricCols = cols.filter(c => c !== filenameKey);
+    // 哪些列是数值列（用于排序/色阶判断）
+    const numericCols = new Set(metricCols.filter(c => results.some(r => typeof r[c] === 'number')));
 
-    let html = `<div class="mb-2"><strong>任务:</strong> ${shortId(taskId)} | <strong>文件数:</strong> ${sorted.length}</div>`;
-    html += '<div class="table-responsive"><table class="table table-striped table-hover result-table" style="font-size:0.85rem">';
-    html += '<thead><tr><th>#</th><th>文件名</th>';
-    metricCols.forEach(c => { html += `<th>${c}</th>`; });
-    html += '<th style="width:180px">试听</th></tr></thead><tbody>';
+    // 预先换取一个短时效音频令牌，渲染时填入每行 <audio> 的 src 使按钮可用。
+    // 但该 token 仅 30 秒有效；用户点播放时若已过期，则现换一个新鲜的再播。
+    let audioToken = '';
+    try { audioToken = await getAudioToken(); } catch (_) { /* 试听不可用不阻断结果展示 */ }
 
-    sorted.forEach((r, i) => {
-      const fname = r[filenameKey] || r['file'] || '';
-      const audioUrl = getMosAudioUrl(taskId, fname);
-      html += `<tr><td>${i + 1}</td><td><strong>${fname}</strong></td>`;
-      metricCols.forEach(c => {
-        const v = r[c];
-        html += `<td>${typeof v === 'number' ? v.toFixed(4) : (v ?? '-')}</td>`;
-      });
-      html += `<td>
-        <audio controls style="height:30px;width:160px" preload="none">
-          <source src="${audioUrl}">
-        </audio>
-      </td></tr>`;
+    // ── 表格状态（闭包管理） ──
+    const PAGE_SIZE = 20;
+    let sortKey = null;       // 当前排序列键（metricCols 之一或 filenameKey）
+    let sortDir = 'asc';      // 'asc' | 'desc'
+    let curPage = 1;
+    let filterText = '';      // 文件名筛选关键字
+
+    // 计算每列 min/max，用于色阶着色
+    const colStats = {};
+    metricCols.forEach(c => {
+      if (!numericCols.has(c)) return;
+      const vals = results.map(r => r[c]).filter(v => typeof v === 'number' && !isNaN(v));
+      if (vals.length) {
+        const mn = Math.min(...vals), mx = Math.max(...vals);
+        colStats[c] = { min: mn, max: mx, range: mx - mn || 1 };
+      }
     });
 
-    html += '</tbody></table></div>';
-    body.innerHTML = html;
+    // 色阶：低分偏红(#fee2e2) → 中性(#f8fafc) → 高分偏绿(#dcfce7)
+    function heatColor(c, v) {
+      const st = colStats[c];
+      if (!st || typeof v !== 'number' || isNaN(v)) return '';
+      const t = (v - st.min) / st.range;          // 0..1
+      if (t <= 0.5) {
+        const k = t / 0.5;                          // 0..1 红→中性
+        return `background:rgb(${254-(254-248)*k},${226-(226-250)*k},${226-(226-252)*k})`;
+      } else {
+        const k = (t - 0.5) / 0.5;                  // 0..1 中性→绿
+        return `background:rgb(${248-(248-220)*k},${250-(250-252)*k},${252-(252-231)*k})`;
+      }
+    }
+
+    function sortedRows() {
+      // 先按文件名筛选
+      let rows = results;
+      if (filterText) {
+        const kw = filterText.toLowerCase();
+        rows = rows.filter(r => String(r[filenameKey] || r['file'] || '').toLowerCase().includes(kw));
+      }
+      rows = [...rows];
+      if (!sortKey) {
+        return sortByFileNameNumeric(rows, filenameKey);
+      }
+      const dir = sortDir === 'asc' ? 1 : -1;
+      rows.sort((a, b) => {
+        if (sortKey === filenameKey) {
+          return String(a[filenameKey] || '').localeCompare(String(b[filenameKey] || '')) * dir;
+        }
+        const va = a[sortKey], vb = b[sortKey];
+        if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * dir;
+        if (va == null) return 1;
+        if (vb == null) return -1;
+        return String(va).localeCompare(String(vb)) * dir;
+      });
+      return rows;
+    }
+
+    function sortArrow(c) {
+      if (sortKey !== c) return '<i class="bi bi-arrow-down-up sort-icon"></i>';
+      return sortDir === 'asc' ? '<i class="bi bi-sort-asc text-primary"></i>' : '<i class="bi bi-sort-desc text-primary"></i>';
+    }
+
+    function renderTable() {
+      const rows = sortedRows();
+      const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+      if (curPage > totalPages) curPage = totalPages;
+      const start = (curPage - 1) * PAGE_SIZE;
+      const pageRows = rows.slice(start, start + PAGE_SIZE);
+
+      let html = `<div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+        <div><strong>任务:</strong> ${shortId(taskId)} | <strong>文件数:</strong> ${rows.length}</div>
+        <div class="d-flex gap-2 flex-wrap">
+          <button class="btn btn-sm btn-outline-success" id="mos-export-pdf-btn"><i class="bi bi-file-earmark-pdf"></i> 导出 PDF</button>
+          <button class="btn btn-sm btn-outline-primary" id="mos-download-xlsx-btn"><i class="bi bi-file-earmark-excel"></i> 下载 Excel</button>
+        </div>
+      </div>`;
+
+      // SNR 成分分析列存在时给出解读提示条（浅蓝列=成分分析，非综合分）
+      const hasSnrCols = metricCols.some(c => SNR_COL_INFO[c]);
+      if (hasSnrCols) {
+        html += `<div class="alert alert-info py-2 small mb-2">
+          <i class="bi bi-info-circle"></i> <strong>SNR 成分分析</strong>（浅蓝底色列，dB 语义，不参与综合得分）：
+          解读顺序 <strong>语音帧占比</strong>（≥30% 才可信）→ <strong>噪底SNR</strong>（稳态底噪有多重）→ <strong>人声残留SNR</strong>（混入多少非人声）→ <strong>残差归因</strong>（污染是什么）。鼠标悬停数值查看档位解读。
+        </div>`;
+      }
+
+      // 排序与筛选工具栏
+      const sortOpts = [`<option value="">按文件名默认</option>`];
+      metricCols.forEach(c => {
+        const sel = sortKey === c ? ' selected' : '';
+        sortOpts.push(`<option value="${_escapeHtml(c)}"${sel}>${_escapeHtml(c)}</option>`);
+      });
+      html += `<div class="d-flex align-items-center gap-2 mb-2 flex-wrap">
+        <span class="text-muted small"><i class="bi bi-sort-${sortDir === 'asc' ? 'up' : 'down'}"></i> 排序</span>
+        <select class="form-select form-select-sm" id="mos-sort-select" style="width:auto">${sortOpts.join('')}</select>
+        <button class="btn btn-sm btn-outline-secondary" id="mos-sort-dir-btn" title="切换升降序">
+          <i class="bi bi-sort-${sortDir === 'asc' ? 'alpha-up' : 'alpha-down'}"></i> ${sortDir === 'asc' ? '升序' : '降序'}
+        </button>
+        <span class="text-muted small ms-2"><i class="bi bi-search"></i> 筛选</span>
+        <input type="text" class="form-control form-control-sm" id="mos-filter-input" placeholder="按文件名筛选…" value="${_escapeHtml(filterText)}" style="width:200px">
+        <span class="text-muted small ms-auto">显示 ${pageRows.length}/${rows.length} 条${filterText ? '（已筛选）' : ''}</span>
+      </div>`;
+
+      html += '<div class="result-table-wrap"><table class="table table-sm table-hover result-table">';
+      html += '<thead><tr>';
+      html += '<th class="th-idx" data-col="__idx">#</th>';
+      html += `<th class="th-name sortable" data-col="${filenameKey}">文件名 ${sortArrow(filenameKey)}</th>`;
+      metricCols.forEach(c => {
+        const cls = numericCols.has(c) ? 'sortable' : '';
+        const disp = SNR_COL_INFO[c] ? SNR_COL_INFO[c].label : c;
+        const htip = SNR_COL_INFO[c] ? '成分分析指标（dB，不参与综合得分）。解读顺序：语音占比→噪底→残留→归因' : _escapeHtml(c);
+        html += `<th class="${cls}" data-col="${c}" title="${_escapeHtml(htip)}">${_escapeHtml(disp)} ${numericCols.has(c) ? sortArrow(c) : ''}</th>`;
+      });
+      html += '<th class="th-audio">试听</th>';
+      html += '</tr></thead><tbody>';
+
+      pageRows.forEach((r, i) => {
+        const idx = start + i + 1;
+        const fname = r[filenameKey] || r['file'] || '';
+        html += `<tr><td class="td-idx">${idx}</td><td class="td-name"><strong>${_escapeHtml(fname)}</strong></td>`;
+        metricCols.forEach(c => {
+          const v = r[c];
+          if (SNR_COL_INFO[c]) {
+            // SNR 列：浅蓝底色区分 dB 语义，hover 档位解读，None 显示 —
+            const style = snrCellStyle(v);
+            const tip = _escapeHtml(SNR_COL_INFO[c].tip(v));
+            const txt = typeof v === 'number' ? v.toFixed(2) : (v ?? '—');
+            html += `<td style="${style}" title="${tip}">${_escapeHtml(String(txt))}</td>`;
+          } else {
+            const style = heatColor(c, v);
+            const txt = typeof v === 'number' ? v.toFixed(4) : (v ?? '-');
+            html += `<td style="${style}">${txt}</td>`;
+          }
+        });
+        const audioUrl = getMosAudioUrl(taskId, fname, audioToken);
+        html += `<td class="td-audio"><audio controls style="height:28px;width:150px" preload="none" src="${audioUrl}" data-task="${_escapeHtml(taskId)}" data-filename="${_escapeHtml(fname)}"></audio></td></tr>`;
+      });
+      html += '</tbody></table></div>';
+
+      // 分页
+      html += '<div class="d-flex justify-content-between align-items-center mt-2 flex-wrap gap-2">';
+      html += `<small class="text-muted">第 ${start + 1}-${Math.min(start + PAGE_SIZE, rows.length)} 条，共 ${rows.length} 条</small>`;
+      html += '<nav><ul class="pagination pagination-sm mb-0">';
+      html += `<li class="page-item ${curPage === 1 ? 'disabled' : ''}"><a class="page-link" href="#" data-page="${curPage - 1}">‹</a></li>`;
+      const maxP = Math.min(totalPages, curPage + 4);
+      const minP = Math.max(1, curPage - 4);
+      for (let p = minP; p <= maxP; p++) {
+        html += `<li class="page-item ${p === curPage ? 'active' : ''}"><a class="page-link" href="#" data-page="${p}">${p}</a></li>`;
+      }
+      html += `<li class="page-item ${curPage === totalPages ? 'disabled' : ''}"><a class="page-link" href="#" data-page="${curPage + 1}">›</a></li>`;
+      html += '</ul></nav>';
+      // 每页条数提示
+      html += `<small class="text-muted">每页 ${PAGE_SIZE} 条</small>`;
+      html += '</div>';
+
+      body.innerHTML = html;
+
+      // 试听令牌续命：渲染时塞入的音频令牌仅 30 秒有效，超过后再点播放会 401 静默失败
+      //（即"有的能播有的不能"的真因）。用户点播放时若令牌已临近过期，现换新鲜的再播。
+      body.querySelectorAll('audio[data-filename]').forEach(el => {
+        el.addEventListener('play', async () => {
+          if (el.dataset.refreshing) return;
+          const tid = el.dataset.task;
+          const fn = el.dataset.filename;
+          if (!tid || !fn) return;
+          // 余 >5 秒视为仍有效，直接用渲染时填好的 src 播放
+          if (_audioToken && Date.now() < _audioTokenExp - 5000) return;
+          el.dataset.refreshing = '1';
+          el.pause();
+          try {
+            const tok = await getAudioToken();
+            el.src = getMosAudioUrl(tid, fn, tok);
+            el.load();
+            await el.play().catch(() => {});
+          } catch (_) { /* 换 token 失败则放任原 src */ }
+          finally { delete el.dataset.refreshing; }
+        });
+      });
+
+      // 绑定排序（表头点击）
+      body.querySelectorAll('th.sortable').forEach(th => {
+        th.addEventListener('click', () => {
+          const c = th.dataset.col;
+          if (sortKey === c) {
+            sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+          } else {
+            sortKey = c;
+            sortDir = 'asc';
+          }
+          curPage = 1;
+          renderTable();
+        });
+      });
+      // 绑定排序下拉选择器
+      const sortSelect = body.querySelector('#mos-sort-select');
+      if (sortSelect) sortSelect.addEventListener('change', () => {
+        sortKey = sortSelect.value || null;
+        curPage = 1;
+        renderTable();
+      });
+      // 绑定升降序切换
+      const sortDirBtn = body.querySelector('#mos-sort-dir-btn');
+      if (sortDirBtn) sortDirBtn.addEventListener('click', () => {
+        sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+        curPage = 1;
+        renderTable();
+      });
+      // 绑定文件名筛选（输入时仅刷新表格内容，不重建输入框以免失焦）
+      const filterInput = body.querySelector('#mos-filter-input');
+      if (filterInput) filterInput.addEventListener('input', () => {
+        filterText = filterInput.value;
+        curPage = 1;
+        // 记录光标位置，重渲染后恢复
+        const pos = filterInput.selectionStart;
+        renderTable();
+        const newInput = body.querySelector('#mos-filter-input');
+        if (newInput) {
+          newInput.focus();
+          const p = Math.min(pos, newInput.value.length);
+          newInput.setSelectionRange(p, p);
+        }
+      });
+      // 绑定分页
+      body.querySelectorAll('.pagination .page-link').forEach(a => {
+        a.addEventListener('click', e => {
+          e.preventDefault();
+          const p = parseInt(a.dataset.page, 10);
+          if (!isNaN(p) && p >= 1 && p <= totalPages && p !== curPage) {
+            curPage = p;
+            renderTable();
+          }
+        });
+      });
+      // 绑定导出 PDF
+      const exportBtn = body.querySelector('#mos-export-pdf-btn');
+      if (exportBtn) exportBtn.addEventListener('click', () => downloadMosPdf(taskId));
+      // 绑定下载 Excel（需带鉴权头，不能用 <a> 跳转）
+      const dlBtn = body.querySelector('#mos-download-xlsx-btn');
+      if (dlBtn) dlBtn.addEventListener('click', () => downloadMosResult(taskId));
+    }
+
+    renderTable();
   } catch (err) {
     body.innerHTML = `<div class="alert alert-danger">加载结果失败: ${err.message}</div>`;
   }
+}
+
+// 导出 MOS 任务结果为 PDF
+async function downloadMosPdf(taskId) {
+  try {
+    showToast('正在生成 PDF 报表，请稍候…', 'info');
+    const resp = await api(apiUrl(`/api/mos/results/${taskId}/export`), { raw: true });
+    const blob = await resp.blob();
+    let fname = `MOS报表_${taskId.slice(0, 8)}.pdf`;
+    const cd = resp.headers.get('content-disposition');
+    if (cd) {
+      const m = cd.match(/filename\*?=(?:UTF-8'')?["']?([^"';\n]+)/i);
+      if (m) fname = decodeURIComponent(m[1]);
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = fname;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) { showToast('导出失败: ' + e.message, 'error'); }
 }
 
 function drawMosChart(results) {
@@ -900,7 +1346,7 @@ function drawMosChart(results) {
       options: {
         responsive: true,
         plugins: { legend: { display: false } },
-        scales: { y: { beginAtZero: true, max: Math.max(5, ...entries.map(([, v]) => v) + 1) } }
+        scales: { y: { beginAtZero: true, max: Math.max(5, ...entries.map(([, v]) => v + 1)) } }
       }
     });
   } catch (_) {}
@@ -930,559 +1376,6 @@ async function deleteMosTask(taskId) {
       showToast('删除成功', 'success');
       loadMosTasks();
     } catch (err) {
-      showToast('删除失败: ' + err.message, 'error');
-    }
-  });
-}
-
-// ==================== 音频修复 ====================
-let restorationAlgs = [];
-let restorationSelectedAlg = null;
-let restorationFile = null;
-
-async function loadRestorationAlgorithms() {
-  try {
-    const data = await api(apiUrl('/api/restoration/algorithms'));
-    restorationAlgs = data.algorithms || data || [];
-    renderRestorationAlgorithms(restorationAlgs);
-  } catch (_) {}
-}
-
-function renderRestorationAlgorithms(algs) {
-  const container = $('restoration-algorithms');
-  if (!algs || algs.length === 0) {
-    container.innerHTML = '<div class="text-muted">暂无可用算法</div>';
-    return;
-  }
-  // 默认选择第一个
-  if (!restorationSelectedAlg && algs.length > 0) restorationSelectedAlg = algs[0].name;
-  container.innerHTML = algs.map(a => {
-    const type = a.type || '深度学习';
-    const typeClass = type.includes('传统') ? 'bg-secondary' : 'bg-info';
-    const selected = restorationSelectedAlg === a.name ? 'selected' : '';
-    return `<div class="col-md-4 col-sm-6">
-      <div class="algorithm-card ${selected}" data-alg="${a.name}" onclick="selectRestorationAlgorithm('${a.name}')">
-        <div class="alg-name">${a.display_name || a.name}</div>
-        <span class="alg-type ${typeClass} text-white">${type}</span>
-        <div class="alg-desc mt-1">${a.description || ''}</div>
-        ${a.advantages ? `<small class="text-success d-block mt-1"><i class="bi bi-check-circle"></i> ${a.advantages}</small>` : ''}
-      </div>
-    </div>`;
-  }).join('');
-  updateRestorationSubmitBtn();
-}
-
-function selectRestorationAlgorithm(name) {
-  restorationSelectedAlg = name;
-  qsa('#restoration-algorithms .algorithm-card').forEach(c => {
-    c.classList.toggle('selected', c.dataset.alg === name);
-  });
-  updateRestorationSubmitBtn();
-}
-
-function initRestorationPage() {
-  const zone = $('restoration-upload-zone');
-  const input = $('restoration-file-input');
-
-  // 拖拽上传
-  if (zone) {
-    zone.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('dragover'); });
-    zone.addEventListener('dragleave', () => zone.classList.remove('dragover'));
-    zone.addEventListener('drop', e => {
-      e.preventDefault();
-      zone.classList.remove('dragover');
-      const files = e.dataTransfer.files;
-      if (files.length > 0) {
-        restorationFile = files[0];
-        $('restoration-file-info').classList.remove('d-none');
-        $('restoration-file-name').textContent = restorationFile.name;
-        $('restoration-file-size').textContent = formatSize(restorationFile.size);
-        updateRestorationSubmitBtn();
-      }
-    });
-  }
-
-  input.addEventListener('change', () => {
-    const files = input.files;
-    restorationFile = files.length > 0 ? files[0] : null;
-    if (restorationFile) {
-      $('restoration-file-info').classList.remove('d-none');
-      $('restoration-file-name').textContent = restorationFile.name;
-      $('restoration-file-size').textContent = formatSize(restorationFile.size);
-    } else {
-      $('restoration-file-info').classList.add('d-none');
-    }
-    updateRestorationSubmitBtn();
-  });
-  $('restoration-submit-btn').addEventListener('click', submitRestorationTask);
-}
-
-function updateRestorationSubmitBtn() {
-  const btn = $('restoration-submit-btn');
-  btn.disabled = !restorationSelectedAlg || !restorationFile;
-}
-
-function showRestorationAlert(type, msg) {
-  const errorEl = $('restoration-error');
-  const successEl = $('restoration-success');
-  if (errorEl) { errorEl.classList.add('d-none'); errorEl.textContent = ''; }
-  if (successEl) { successEl.classList.add('d-none'); successEl.textContent = ''; }
-  const target = type === 'success' ? successEl : errorEl;
-  if (target) {
-    target.textContent = msg;
-    target.classList.remove('d-none');
-    setTimeout(() => { target.classList.add('d-none'); target.textContent = ''; }, 4000);
-  }
-}
-
-async function submitRestorationTask() {
-  const btn = $('restoration-submit-btn');
-  btn.disabled = true;
-  btn.innerHTML = '<div class="spinner-border spinner-border-sm"></div> 处理中...';
-  try {
-    // 上传
-    const fd = new FormData();
-    fd.append('file', restorationFile);
-    fd.append('algorithm', restorationSelectedAlg);
-    const uploadData = await api(apiUrl('/api/restoration/upload'), { method: 'POST', formData: true, body: fd });
-    const taskId = uploadData.task_id || uploadData.task_ids?.[0];
-    if (taskId) {
-      await api(apiUrl(`/api/restoration/process/${taskId}`), { method: 'POST' });
-      showToast('修复任务已提交', 'success');
-    }
-    loadRestorationTasks();
-    $('restoration-tab-tasks').click();
-  } catch (err) {
-    showRestorationAlert('error', '提交失败: ' + err.message);
-    showToast('提交失败: ' + err.message, 'error');
-  } finally {
-    btn.disabled = false;
-    btn.innerHTML = '<i class="bi bi-play-fill"></i> 开始修复';
-    // 清空文件选择，允许立即选择新文件
-    $('restoration-file-input').value = '';
-    restorationFile = null;
-    $('restoration-file-info').classList.add('d-none');
-    updateRestorationSubmitBtn();
-  }
-}
-
-async function loadRestorationTasks() {
-  try {
-    const data = await api(apiUrl('/api/restoration/tasks'));
-    const tasks = data.tasks || data || [];
-    renderRestorationTasks(tasks);
-  } catch (_) {}
-}
-
-function _isRestorationActive(t) {
-  const s = t.status;
-  return s === 'processing' || s === 'pending' || s === 'queued';
-}
-
-function _restorationActionsHtml(t) {
-  const status = t.status || 'pending';
-  return `${statusBadge(status)}
-    ${status === 'completed' ? `
-      <button class="btn btn-sm btn-outline-info" onclick="toggleRestorationCompare('${t.task_id}', this)"><i class="bi bi-play-circle"></i> 试听对比</button>
-      <button class="btn btn-sm btn-outline-success" onclick="downloadRestorationResult('${t.task_id}')"><i class="bi bi-download"></i></button>
-    ` : ''}
-    <button class="btn btn-sm btn-outline-danger" onclick="deleteRestorationTask('${t.task_id}')"><i class="bi bi-trash"></i></button>`;
-}
-
-function _buildRestorationTaskHtml(t) {
-  const status = t.status || 'pending';
-  const progress = t.progress || 0;
-  const fileName = t.filename || t.file_name || shortId(t.task_id);
-  const algName = t.algorithm || '';
-  const isActive = _isRestorationActive(t);
-  return `<div class="task-item" id="restoration-task-${t.task_id}">
-    <div class="task-header">
-      <div>
-        <span class="task-file">${_escapeHtml(fileName)}</span>
-        ${algName ? `<span class="badge bg-info ms-2">${_escapeHtml(algName)}</span>` : ''}
-        <span class="task-id ms-2">${shortId(t.task_id)}</span>
-      </div>
-      <div class="task-actions">
-        ${_restorationActionsHtml(t)}
-      </div>
-    </div>
-    <div class="restoration-progress-wrap mt-2" ${isActive ? '' : 'style="display:none"'}>
-      <div class="progress" style="height:6px"><div class="progress-bar progress-bar-striped progress-bar-animated" style="width:${progress}%"></div></div>
-      <div id="restoration-progress-${shortId(t.task_id)}" class="progress-detail"></div>
-    </div>
-    <div class="task-detail">创建: ${formatDate(t.created_at || t.create_time)}${t.duration ? ` | 耗时: ${t.duration.toFixed(1)}s` : ''}</div>
-    <div class="restoration-compare-${t.task_id} d-none mt-2"></div>
-  </div>`;
-}
-
-function _updateRestorationTaskElement(el, t) {
-  const isActive = _isRestorationActive(t);
-  // 重建 actions（状态徽章 + 按钮，处理 active→completed 转换）
-  const actionsEl = el.querySelector('.task-actions');
-  if (actionsEl) actionsEl.innerHTML = _restorationActionsHtml(t);
-  // 进度区显隐 + 进度条宽度
-  const wrap = el.querySelector('.restoration-progress-wrap');
-  if (wrap) {
-    wrap.style.display = isActive ? '' : 'none';
-    if (isActive) {
-      const bar = wrap.querySelector('.progress-bar');
-      if (bar) bar.style.width = (t.progress || 0) + '%';
-    }
-  }
-}
-
-function renderRestorationTasks(tasks) {
-  $('restoration-task-count').textContent = tasks ? tasks.length : 0;
-  const container = $('restoration-task-list');
-  if (!tasks || tasks.length === 0) {
-    // 清空时断开所有 WS
-    Object.keys(state.restorationWsConnections).forEach(id => disconnectRestorationWs(id));
-    container.innerHTML = '<div class="text-center text-muted py-4"><i class="bi bi-inbox"></i> 暂无任务 <button class="btn btn-sm btn-primary ms-2" onclick="document.getElementById(\'restoration-tab-upload\').click()">创建第一个修复任务</button></div>';
-    return;
-  }
-
-  // 判断是否需要全量渲染（首次或所有卡片都被移除）
-  const needsFullRender = !container.querySelector('.task-item');
-  if (needsFullRender) {
-    container.innerHTML = tasks.map(t => _buildRestorationTaskHtml(t)).join('');
-    tasks.forEach(t => { if (_isRestorationActive(t)) connectRestorationWs(t.task_id); });
-    return;
-  }
-
-  // 增量更新（避免全量 innerHTML 替换破坏 WS 实时更新的 DOM 与已展开的对比面板）
-  const existingIds = new Set();
-  tasks.forEach(t => {
-    existingIds.add(t.task_id);
-    const el = $(`restoration-task-${t.task_id}`);
-    if (el) {
-      _updateRestorationTaskElement(el, t);
-    } else {
-      // 新任务 → 插入到列表顶部
-      container.insertAdjacentHTML('afterbegin', _buildRestorationTaskHtml(t));
-      if (_isRestorationActive(t)) connectRestorationWs(t.task_id);
-    }
-  });
-
-  // 移除已删除的任务（本地删除或别的客户端删除）
-  container.querySelectorAll('.task-item[id^="restoration-task-"]').forEach(el => {
-    const id = el.id.replace('restoration-task-', '');
-    if (!existingIds.has(id)) {
-      disconnectRestorationWs(id);
-      el.remove();
-    }
-  });
-}
-
-/** WebSocket推送的处理进度步骤 — 根据后端报告的步骤名确定完成状态 */
-function renderRestorationProgressSteps(taskId, progress, message) {
-  const container = $(`restoration-progress-${shortId(taskId)}`);
-  if (!container) return;
-  const stepMatch = message ? message.match(/^\[(\w+)\](.+)/) : null;
-  if (!stepMatch) {
-    container.innerHTML = `<div class="progress-step active"><span class="step-icon"><div class="spinner-border spinner-sm" role="status"></div></span><span>${_escapeHtml(message || '处理中...')}</span></div>`;
-    return;
-  }
-  const currentStep = stepMatch[1].toLowerCase();
-  const stepDesc = stepMatch[2].trim();
-  const order = state.restorationStepOrder;
-  const currentIdx = order.indexOf(currentStep);
-  const hasCurrent = currentIdx >= 0;
-  let html = '';
-  order.forEach(step => {
-    const stepLabel = state.restorationStepNames[step] || step;
-    const idx = order.indexOf(step);
-    const isCompleted = hasCurrent && idx < currentIdx;
-    const isActive = step === currentStep;
-    let iconHtml;
-    if (isActive) iconHtml = '<div class="spinner-border spinner-sm" role="status"></div>';
-    else if (isCompleted) iconHtml = '<i class="bi bi-check-circle-fill text-success" style="font-size:.85rem"></i>';
-    else iconHtml = '<i class="bi bi-circle" style="font-size:.85rem;color:#ddd"></i>';
-    html += `<div class="progress-step ${isActive ? 'active' : ''} ${isCompleted ? 'completed' : ''}">
-      <span class="step-icon">${iconHtml}</span>
-      <span>${stepLabel}</span>
-      ${isActive ? `<span class="ms-1 small text-muted">— ${_escapeHtml(stepDesc)}</span>` : ''}
-    </div>`;
-  });
-  container.innerHTML = html;
-}
-
-/** 连接到WebSocket获取实时进度 */
-function connectRestorationWs(taskId) {
-  if (state.restorationWsConnections[taskId]) return;
-  try {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/api/restoration/ws/${taskId}`;
-    const ws = new WebSocket(wsUrl);
-    state.restorationWsConnections[taskId] = ws;
-
-    ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        if (data.status && data.progress !== undefined) {
-          const el = $(`restoration-task-${taskId}`);
-          if (el) {
-            const bar = el.querySelector('.progress-bar');
-            if (bar) bar.style.width = data.progress + '%';
-            renderRestorationProgressSteps(taskId, data.progress, data.message || '');
-          }
-          if (data.status === 'completed') {
-            disconnectRestorationWs(taskId);
-            // 拉取终态（result_file 等仅在后端 tasks dict 中）
-            loadRestorationTasks();
-          } else if (data.status === 'failed') {
-            disconnectRestorationWs(taskId);
-            showRestorationAlert('error', data.message || '修复失败');
-            loadRestorationTasks();
-          }
-        }
-      } catch (_) {}
-    };
-
-    ws.onerror = () => { disconnectRestorationWs(taskId); };
-    ws.onclose = () => { disconnectRestorationWs(taskId); };
-
-    // 5分钟超时自动断开（防止残留连接）
-    setTimeout(() => {
-      if (state.restorationWsConnections[taskId]) {
-        disconnectRestorationWs(taskId);
-      }
-    }, 300000);
-  } catch (_) {
-    // WebSocket不可用时静默失败
-  }
-}
-
-function disconnectRestorationWs(taskId) {
-  if (state.restorationWsConnections[taskId]) {
-    try { state.restorationWsConnections[taskId].close(); } catch (_) {}
-    delete state.restorationWsConnections[taskId];
-  }
-}
-
-// WaveSurfer 实例缓存（避免重复创建）
-const _wavesurferInstances = {};
-
-async function toggleRestorationCompare(taskId, btn) {
-  const container = qs(`.restoration-compare-${taskId}`);
-  if (!container) return;
-  if (!container.classList.contains('d-none')) {
-    container.classList.add('d-none');
-    if (btn) btn.innerHTML = '<i class="bi bi-play-circle"></i> 试听对比';
-    // 暂停所有相关波形播放
-    const origKey = `orig-${taskId}`;
-    const procKey = `proc-${taskId}`;
-    if (_wavesurferInstances[origKey]) _wavesurferInstances[origKey].pause();
-    if (_wavesurferInstances[procKey]) _wavesurferInstances[procKey].pause();
-    return;
-  }
-  container.classList.remove('d-none');
-  if (btn) btn.innerHTML = '<i class="bi bi-pause-circle"></i> 收起对比';
-  if (!container.dataset.loaded) {
-    container.dataset.loaded = 'true';
-    const token = getToken();
-    const srcUrl = apiUrl(`/api/restoration/source/${taskId}?token=${token}`);
-    const resultUrl = apiUrl(`/api/restoration/download/${taskId}?token=${token}`);
-    const origWaveId = `wave-original-${shortId(taskId)}`;
-    const procWaveId = `wave-processed-${shortId(taskId)}`;
-    
-    container.innerHTML = `<div class="audio-compare">
-      <div class="audio-side">
-        <div class="audio-side-header original"><i class="bi bi-soundwave"></i> 原始音频</div>
-        <div class="waveform-controls">
-          <button class="waveform-play-btn original-btn" data-wave-id="${origWaveId}" onclick="toggleWaveformPlay('${taskId}', 'orig')">
-            <i class="bi bi-play-fill"></i>
-          </button>
-          <span class="waveform-time" id="time-${origWaveId}">00:00 / 00:00</span>
-        </div>
-        <div id="${origWaveId}" class="waveform-container"></div>
-      </div>
-      <div class="arrow-indicator"><i class="bi bi-arrow-right"></i></div>
-      <div class="audio-side">
-        <div class="audio-side-header processed"><i class="bi bi-soundwave"></i> 修复后音频</div>
-        <div class="waveform-controls">
-          <button class="waveform-play-btn processed-btn" data-wave-id="${procWaveId}" onclick="toggleWaveformPlay('${taskId}', 'proc')">
-            <i class="bi bi-play-fill"></i>
-          </button>
-          <span class="waveform-time" id="time-${procWaveId}">00:00 / 00:00</span>
-        </div>
-        <div id="${procWaveId}" class="waveform-container"></div>
-      </div>
-    </div>`;
-    
-    // 创建 WaveSurfer 实例
-    createWaveSurfer(origWaveId, srcUrl, '#fa8c16', '#d46b08', taskId, 'orig');
-    createWaveSurfer(procWaveId, resultUrl, '#73d13d', '#389e0d', taskId, 'proc');
-  }
-}
-
-/**
- * 切换波形播放/暂停
- */
-function toggleWaveformPlay(taskId, type) {
-  const key = `${type}-${taskId}`;
-  const ws = _wavesurferInstances[key];
-  if (!ws) return;
-  
-  if (ws.isPlaying()) {
-    ws.pause();
-  } else {
-    // 播放前暂停另一侧
-    const otherKey = type === 'orig' ? `proc-${taskId}` : `orig-${taskId}`;
-    if (_wavesurferInstances[otherKey]) {
-      _wavesurferInstances[otherKey].pause();
-    }
-    ws.play();
-  }
-}
-
-/**
- * 格式化时间 mm:ss
- */
-function formatTime(seconds) {
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-}
-
-/**
- * 创建 WaveSurfer 波形控件
- * @param {string} containerId - 容器元素 ID
- * @param {string} audioUrl - 音频 URL
- * @param {string} waveColor - 波形颜色（未播放部分）
- * @param {string} progressColor - 进度颜色（已播放部分）
- * @param {string} taskId - 任务 ID
- * @param {string} type - 类型标识 ('orig' 或 'proc')
- */
-function createWaveSurfer(containerId, audioUrl, waveColor, progressColor, taskId, type) {
-  const container = document.getElementById(containerId);
-  if (!container || typeof WaveSurfer === 'undefined') {
-    // WaveSurfer 未加载，回退到简单提示
-    if (container) container.innerHTML = '<div class="waveform-fallback"><i class="bi bi-hourglass-split"></i> 波形加载中...</div>';
-    return;
-  }
-  
-  const key = `${type}-${taskId}`;
-  const timeEl = document.getElementById(`time-${containerId}`);
-  const playBtn = document.querySelector(`button[data-wave-id="${containerId}"]`);
-  
-  // 清理旧实例（如有）
-  if (_wavesurferInstances[key]) {
-    _wavesurferInstances[key].destroy();
-    delete _wavesurferInstances[key];
-  }
-  
-  // 创建新实例
-  const wavesurfer = WaveSurfer.create({
-    container: `#${containerId}`,
-    waveColor: waveColor,
-    progressColor: progressColor,
-    cursorColor: progressColor,
-    cursorWidth: 2,
-    barWidth: 2,
-    barGap: 1,
-    barRadius: 2,
-    height: 64,
-    normalize: true,
-    hideScrollbar: true,
-    fillParent: true,
-    responsive: true,
-    backend: 'WebAudio',
-    url: audioUrl,
-  });
-  
-  _wavesurferInstances[key] = wavesurfer;
-  
-  // 播放/暂停事件 - 更新按钮图标
-  wavesurfer.on('play', () => {
-    if (playBtn) playBtn.innerHTML = '<i class="bi bi-pause-fill"></i>';
-    // 同步暂停另一侧波形（避免同时播放）
-    const otherKey = type === 'orig' ? `proc-${taskId}` : `orig-${taskId}`;
-    if (_wavesurferInstances[otherKey]) {
-      _wavesurferInstances[otherKey].pause();
-      const otherBtn = document.querySelector(`button[data-wave-id="${otherKey.replace(type === 'orig' ? 'proc' : 'orig', type)}"]`);
-      // 更新另一侧按钮图标
-      const otherContainerId = type === 'orig' 
-        ? `wave-processed-${shortId(taskId)}` 
-        : `wave-original-${shortId(taskId)}`;
-      const otherPlayBtn = document.querySelector(`button[data-wave-id="${otherContainerId}"]`);
-      if (otherPlayBtn) otherPlayBtn.innerHTML = '<i class="bi bi-play-fill"></i>';
-    }
-  });
-  
-  wavesurfer.on('pause', () => {
-    if (playBtn) playBtn.innerHTML = '<i class="bi bi-play-fill"></i>';
-  });
-  
-  wavesurfer.on('finish', () => {
-    if (playBtn) playBtn.innerHTML = '<i class="bi bi-play-fill"></i>';
-  });
-  
-  // 时间更新
-  wavesurfer.on('ready', () => {
-    container.classList.add('waveform-ready');
-    const duration = wavesurfer.getDuration();
-    if (timeEl) timeEl.textContent = `00:00 / ${formatTime(duration)}`;
-  });
-  
-  wavesurfer.on('audioprocess', (currentTime) => {
-    const duration = wavesurfer.getDuration();
-    if (timeEl) timeEl.textContent = `${formatTime(currentTime)} / ${formatTime(duration)}`;
-  });
-  
-  wavesurfer.on('seeking', (currentTime) => {
-    const duration = wavesurfer.getDuration();
-    if (timeEl) timeEl.textContent = `${formatTime(currentTime)} / ${formatTime(duration)}`;
-  });
-  
-  // 加载错误处理
-  wavesurfer.on('error', (err) => {
-    console.warn(`WaveSurfer 加载失败 (${type}):`, err);
-    container.innerHTML = `<div class="waveform-error">
-      <i class="bi bi-exclamation-triangle"></i> 波形加载失败
-      <button class="btn btn-sm btn-outline-secondary ms-2" onclick="retryWaveform('${containerId}','${audioUrl}','${waveColor}','${progressColor}','${taskId}','${type}')">
-        <i class="bi bi-arrow-clockwise"></i> 重试
-      </button>
-    </div>`;
-  });
-}
-
-/**
- * 重试加载波形
- */
-function retryWaveform(containerId, audioUrl, waveColor, progressColor, taskId, type) {
-  const container = document.getElementById(containerId);
-  if (container) container.innerHTML = '<div class="waveform-fallback"><i class="bi bi-hourglass-split"></i> 加载中...</div>';
-  createWaveSurfer(containerId, audioUrl, waveColor, progressColor, taskId, type);
-}
-
-async function downloadRestorationResult(taskId) {
-  try {
-    const token = getToken();
-    const resp = await fetch(apiUrl(`/api/restoration/download/${taskId}?token=${token}`));
-    if (!resp.ok) throw new Error('下载失败');
-    const blob = await resp.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `修复结果_${shortId(taskId)}.wav`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  } catch (err) {
-    showToast('下载失败: ' + err.message, 'error');
-  }
-}
-
-async function deleteRestorationTask(taskId) {
-  showConfirm('确定要删除此任务吗？', async () => {
-    try {
-      disconnectRestorationWs(taskId);
-      await api(apiUrl(`/api/restoration/tasks/${taskId}`), { method: 'DELETE' });
-      showToast('删除成功', 'success');
-      loadRestorationTasks();
-    } catch (err) {
-      showRestorationAlert('error', '删除失败: ' + err.message);
       showToast('删除失败: ' + err.message, 'error');
     }
   });
@@ -1561,33 +1454,26 @@ async function drawWaveform(canvasId, url, color) {
     const cctx = canvas.getContext('2d');
     cctx.scale(2, 2);
     cctx.clearRect(0, 0, w, h);
-    // 简化的波形绘制
+    // 简化的波形绘制：上下半部分对称，提取公共取样/绘制逻辑避免重复
     const step = Math.ceil(data.length / w);
-    cctx.beginPath();
-    cctx.strokeStyle = color;
-    cctx.lineWidth = 1.5;
     const mid = h / 2;
-    for (let i = 0; i < w; i++) {
-      let max = 0;
-      for (let j = 0; j < step && i * step + j < data.length; j++) {
-        const abs = Math.abs(data[i * step + j]);
-        if (abs > max) max = abs;
+    const drawHalf = (sign) => {
+      cctx.beginPath();
+      cctx.strokeStyle = color;
+      cctx.lineWidth = 1.5;
+      for (let i = 0; i < w; i++) {
+        let max = 0;
+        for (let j = 0; j < step && i * step + j < data.length; j++) {
+          const abs = Math.abs(data[i * step + j]);
+          if (abs > max) max = abs;
+        }
+        cctx.moveTo(i, mid);
+        cctx.lineTo(i, mid + sign * max * mid * 0.8);
       }
-      cctx.moveTo(i, mid);
-      cctx.lineTo(i, mid - max * mid * 0.8);
-    }
-    cctx.stroke();
-    cctx.beginPath();
-    for (let i = 0; i < w; i++) {
-      let max = 0;
-      for (let j = 0; j < step && i * step + j < data.length; j++) {
-        const abs = Math.abs(data[i * step + j]);
-        if (abs > max) max = abs;
-      }
-      cctx.moveTo(i, mid);
-      cctx.lineTo(i, mid + max * mid * 0.8);
-    }
-    cctx.stroke();
+      cctx.stroke();
+    };
+    drawHalf(-1); // 上半
+    drawHalf(1);  // 下半
   } catch (_) {}
 }
 
@@ -1607,23 +1493,45 @@ function renderRefAudioList(items) {
     container.innerHTML = '<div class="text-center text-muted py-4"><i class="bi bi-inbox"></i> 暂无参考音频</div>';
     return;
   }
+  // 编辑/删除参考音频为管理员专属；普通用户仅可播放/下载
+  const canManage = !!(state.user && state.user.is_admin);
+  const esc = _escapeHtml;
+  // 用户可控字段（文件名/描述）统一转义；id 用作 data 属性经属性转义，避免内联 onclick 注入
   container.innerHTML = items.map(item => {
-    const id = item.id || item.audio_id;
-    const fname = item.filename || item.file_name || item.original_name || '未知';
+    const id = String(item.id || item.audio_id || '');
+    const fname = esc(item.filename || item.file_name || item.original_name || '未知');
+    const desc = esc(item.description || '');
     const fsize = item.file_size || item.size || 0;
+    const isMusic = item.audio_type === 'music';
+    const typeBadge = isMusic
+      ? '<span class="badge bg-info-subtle text-info-emphasis border border-info me-1"><i class="bi bi-music-note-beamed"></i> 音乐</span>'
+      : '<span class="badge bg-secondary-subtle text-secondary-emphasis border border-secondary me-1"><i class="bi bi-person-voice"></i> 人声</span>';
+    const manageBtns = canManage
+      ? `<button class="btn btn-sm btn-outline-info ref-act" data-act="edit" data-id="${esc(id)}"><i class="bi bi-pencil"></i></button>
+         <button class="btn btn-sm btn-outline-danger ref-act" data-act="delete" data-id="${esc(id)}"><i class="bi bi-trash"></i></button>`
+      : '';
     return `<div class="ref-audio-item">
       <div class="ref-audio-info">
-        <div class="ref-audio-name">${fname}</div>
-        <div class="ref-audio-meta">${item.duration ? item.duration.toFixed(1) + 's' : ''} ${item.sample_rate ? '| ' + item.sample_rate + 'Hz' : ''} ${fsize ? '| ' + formatSize(fsize) : ''}${item.description ? ' | ' + item.description : ''}</div>
+        <div class="ref-audio-name">${typeBadge}${fname}</div>
+        <div class="ref-audio-meta">${item.duration ? item.duration.toFixed(1) + 's' : ''} ${item.sample_rate ? '| ' + item.sample_rate + 'Hz' : ''} ${fsize ? '| ' + formatSize(fsize) : ''}${desc ? ' | ' + desc : ''}</div>
       </div>
       <div class="task-actions">
-        <button class="btn btn-sm btn-outline-primary" onclick="playRefAudio('${id}')"><i class="bi bi-play-circle"></i></button>
-        <button class="btn btn-sm btn-outline-info" onclick="editRefAudio('${id}')"><i class="bi bi-pencil"></i></button>
-        <button class="btn btn-sm btn-outline-success" onclick="downloadRefAudio('${id}')"><i class="bi bi-download"></i></button>
-        <button class="btn btn-sm btn-outline-danger" onclick="deleteRefAudio('${id}')"><i class="bi bi-trash"></i></button>
+        <button class="btn btn-sm btn-outline-primary ref-act" data-act="play" data-id="${esc(id)}"><i class="bi bi-play-circle"></i></button>
+        ${manageBtns}
+        <button class="btn btn-sm btn-outline-success ref-act" data-act="download" data-id="${esc(id)}"><i class="bi bi-download"></i></button>
       </div>
     </div>`;
   }).join('');
+  // 事件委托绑定，避免内联 onclick 字符串拼接导致的 XSS / 引号逃逸
+  container.querySelectorAll('.ref-act').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const { act, id } = btn.dataset;
+      if (act === 'play') playRefAudio(id);
+      else if (act === 'download') downloadRefAudio(id);
+      else if (act === 'edit') editRefAudio(id);
+      else if (act === 'delete') deleteRefAudio(id);
+    });
+  });
 }
 
 function updateRefStats(items) {
@@ -1635,6 +1543,54 @@ function updateRefStats(items) {
 }
 
 function initReferencePage() {
+  // 合成总参考音频（speech_src.wav）：试听/下载
+  $('symsrc-play-btn').addEventListener('click', async () => {
+    // 用短时效音频令牌拼 URL，避免登录 JWT 进音频 URL（日志/Referer 泄露）
+    const url = await withAudioTokenUrl(apiUrl('/api/reference-audio/synthesized-src/download'));
+    const btn = $('symsrc-play-btn');
+    if (audioEl.src !== url || audioEl.paused) {
+      audioEl.src = url;
+      audioEl.play().catch(() => {});
+      btn.innerHTML = '<i class="bi bi-pause-circle"></i> 暂停';
+    } else {
+      audioEl.pause();
+      btn.innerHTML = '<i class="bi bi-play-circle"></i> 试听';
+    }
+  });
+  audioEl.addEventListener('play', () => {
+    if (audioEl.src.includes('synthesized-src')) {
+      $('symsrc-play-btn').innerHTML = '<i class="bi bi-pause-circle"></i> 暂停';
+    }
+  });
+  audioEl.addEventListener('pause', () => {
+    if (audioEl.src.includes('synthesized-src')) {
+      $('symsrc-play-btn').innerHTML = '<i class="bi bi-play-circle"></i> 试听';
+    }
+  });
+  audioEl.addEventListener('ended', () => {
+    if (audioEl.src.includes('synthesized-src')) {
+      $('symsrc-play-btn').innerHTML = '<i class="bi bi-play-circle"></i> 试听';
+    }
+  });
+  $('symsrc-download-btn').addEventListener('click', async () => {
+    try {
+      // 下载走 Authorization 头（不进 URL），用登录 JWT 即可
+      const resp = await fetch(apiUrl('/api/reference-audio/synthesized-src/download'), { headers: getAuthHeaders() });
+      if (!resp.ok) throw new Error('下载失败');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'speech_src.wav';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showToast('下载失败: ' + err.message, 'error');
+    }
+  });
+
   $('ref-file-input').addEventListener('change', () => {
     const files = $('ref-file-input').files;
     if (files.length > 0) {
@@ -1658,13 +1614,16 @@ async function uploadRefAudio() {
   btn.disabled = true;
   spinner.classList.remove('d-none');
   try {
+    const refType = ($('ref-upload-type') && $('ref-upload-type').value) || 'speech';
     if (files.length === 1) {
       const fd = new FormData();
       fd.append('file', files[0]);
+      fd.append('audio_type', refType);
       await api(apiUrl('/api/reference-audio/upload'), { method: 'POST', formData: true, body: fd });
     } else {
       const fd = new FormData();
       for (const f of files) fd.append('files', f);
+      fd.append('audio_type', refType);
       await api(apiUrl('/api/reference-audio/upload-batch'), { method: 'POST', formData: true, body: fd });
     }
     showToast('上传成功', 'success');
@@ -1701,6 +1660,7 @@ async function editRefAudio(id) {
     $('ref-edit-duration').value = item.duration ? item.duration.toFixed(2) + 's' : '';
     $('ref-edit-samplerate').value = item.sample_rate ? item.sample_rate + ' Hz' : '';
     $('ref-edit-description').value = item.description || '';
+    $('ref-edit-type').value = item.audio_type || 'speech';
     $('ref-edit-groundtruth').value = item.ground_truth_text || '';
     new bootstrap.Modal($('ref-edit-modal')).show();
   } catch (err) {
@@ -1717,6 +1677,7 @@ async function saveRefAudioEdit() {
       body: {
         description: $('ref-edit-description').value,
         ground_truth_text: $('ref-edit-groundtruth').value,
+        audio_type: $('ref-edit-type').value,
       }
     });
     showToast('保存成功', 'success');
@@ -1727,9 +1688,9 @@ async function saveRefAudioEdit() {
   }
 }
 
-function playRefAudio(id) {
-  const token = getToken();
-  const url = apiUrl(`/api/reference-audio/download/${id}?token=${encodeURIComponent(token || '')}`);
+async function playRefAudio(id) {
+  // 用短时效音频令牌拼 URL，避免登录 JWT 进音频 URL（日志/Referer 泄露）
+  const url = await withAudioTokenUrl(apiUrl(`/api/reference-audio/download/${id}`));
   if (audioEl.src !== url || audioEl.paused) {
     audioEl.src = url;
     audioEl.play().catch(() => {});
@@ -1740,8 +1701,8 @@ function playRefAudio(id) {
 
 async function downloadRefAudio(id) {
   try {
-    const token = getToken();
-    const resp = await fetch(apiUrl(`/api/reference-audio/download/${id}?token=${token}`));
+    // 下载走 Authorization 头（不进 URL），用登录 JWT 即可
+    const resp = await fetch(apiUrl(`/api/reference-audio/download/${id}`), { headers: getAuthHeaders() });
     if (!resp.ok) throw new Error('下载失败');
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);
@@ -1759,21 +1720,59 @@ async function downloadRefAudio(id) {
 
 // ==================== 确认对话框 ====================
 let confirmCallback = null;
+// 嵌套 Modal 修复：Bootstrap 5 多层 Modal 共享同一 z-index，后开的确认框及其
+// backdrop 会被父 Modal（如留言板）的 backdrop 盖住、无法点击。解决：把确认框
+// 及其 backdrop 抬到比所有业务 Modal 更高的层级。
+function _stackModalOnTop(modalEl) {
+  modalEl.style.zIndex = '1080';
+  // backdrop 是 .show() 之后才插入 <body> 的元素，取最后插入的那个
+  const backdrops = qsa('.modal-backdrop');
+  if (backdrops.length) backdrops[backdrops.length - 1].style.zIndex = '1075';
+}
 
 function showConfirm(msg, cb) {
   confirmCallback = cb;
   $('confirm-modal-body').textContent = msg;
+  const confirmEl = $('confirm-modal');
   $('confirm-modal-ok').onclick = () => {
-    bootstrap.Modal.getInstance($('confirm-modal')).hide();
+    bootstrap.Modal.getInstance(confirmEl).hide();
     if (confirmCallback) confirmCallback();
     confirmCallback = null;
   };
-  new bootstrap.Modal($('confirm-modal')).show();
+  const inst = bootstrap.Modal.getInstance(confirmEl) || new bootstrap.Modal(confirmEl);
+  // backdrop 插入发生在 show 之后的一帧，用 shown 事件回调调整层级
+  confirmEl.addEventListener('shown.bs.modal', () => _stackModalOnTop(confirmEl), { once: true });
+  inst.show();
+}
+
+let promptCallback = null;
+/** 通用输入对话框：title 标题、msg 提示语、deflt 输入框默认值、cb(值) 回调 */
+function showPrompt(title, msg, deflt, cb) {
+  promptCallback = cb;
+  $('prompt-modal-title').textContent = title || '输入';
+  $('prompt-modal-msg').textContent = msg || '';
+  const input = $('prompt-modal-input');
+  input.value = deflt || '';
+  const modal = new bootstrap.Modal($('prompt-modal'));
+  const submit = () => {
+    modal.hide();
+    if (promptCallback) promptCallback(input.value);
+    promptCallback = null;
+  };
+  $('prompt-modal-ok').onclick = submit;
+  input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } };
+  const promptEl = $('prompt-modal');
+  promptEl.addEventListener('shown.bs.modal', () => _stackModalOnTop(promptEl), { once: true });
+  modal.show();
+  // 自动聚焦并选中输入文本
+  setTimeout(() => { input.focus(); input.select(); }, 200);
 }
 
 // ==================== 轮询 =====================
+const POLL_INTERVAL_ACTIVE = 2000; // 有活动任务时的轮询间隔
+const POLL_INTERVAL_IDLE = 5000;   // 空闲轮询间隔
 let _pollTimerId = null;
-let _pollIntervalCurrent = 5000;
+let _pollIntervalCurrent = POLL_INTERVAL_IDLE;
 
 function startPolling() {
   if (_pollTimerId) return;
@@ -1806,10 +1805,8 @@ async function doPoll() {
     );
   }
 
-  // 有活动任务时2秒轮询，无活动时5秒
-  _pollIntervalCurrent = hasActive ? 2000 : 5000;
-
-  loadRestorationTasks();
+  // 有活动任务时高频轮询，空闲时低频
+  _pollIntervalCurrent = hasActive ? POLL_INTERVAL_ACTIVE : POLL_INTERVAL_IDLE;
 
   schedulePoll();
 }
@@ -1819,6 +1816,8 @@ async function doPoll() {
 // 立即执行：认证检查和页面切换（不依赖 Bootstrap / CDN 脚本）
 // app.js 位于页面底部，此时上方 DOM 已全部就绪
 // 不等 DOMContentLoaded — 那会阻塞在远程 CDN 脚本加载上（可能几秒）
+// 先拉取认证模式（CAS/本地）以切换登录页文案（免认证接口，不阻塞登录流程）
+loadAuthConfig();
 checkAuth();
 
 // 事件绑定 — DOM 已就绪
@@ -1828,891 +1827,217 @@ $('api-doc-btn').addEventListener('click', () => {
   $('api-doc-base-url').textContent = window.location.origin;
   new bootstrap.Modal($('api-doc-modal')).show();
 });
-$('ref-audio-btn').addEventListener('click', () => {
-  loadRefAudioList();
-  new bootstrap.Modal($('ref-audio-modal')).show();
+
+// 使用手册：全屏弹窗内切换客观/主观指导页
+$('user-guide-btn').addEventListener('click', () => {
+  new bootstrap.Modal($('user-guide-modal')).show();
+});
+document.querySelectorAll('#guide-tabs button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#guide-tabs button').forEach(b => {
+      b.classList.remove('active', 'btn-light');
+      b.classList.add('btn-outline-light');
+    });
+    btn.classList.add('active', 'btn-light');
+    btn.classList.remove('btn-outline-light');
+    const which = btn.dataset.guide;
+    const frame = $('guide-frame');
+    frame.src = which === 'subjective' ? '/subjective_guide.html?v=20260826b' : '/objective_guide.html?v=20260826b';
+  });
 });
 
-// ==================== ASR 语音识别评测 ====================
-// 注意: 变量声明必须在 initAsrPage() 之前，避免 let TDZ 错误
-let asrAlgorithms = [];
-let asrSelectedAlgorithm = '';
-let asrFile = null;
-let asrDatasets = [];
-let asrBenchmarkAlgos = new Set();
-let leaderboardData = null;
+// 更新日志 / 留言板
+$('changelog-btn').addEventListener('click', showChangelog);
+$('feedback-btn').addEventListener('click', () => {
+  new bootstrap.Modal($('feedback-modal')).show();
+  loadFeedbackMessages();
+});
 
 // 初始化各页面
 initMosPage();
-initRestorationPage();
 initReferencePage();
-initAsrPage();
+initFeedbackPage();
+
+// ==================== 更新日志 / 留言板 ====================
+// 极简 Markdown 渲染：仅处理标题、粗体、列表、分隔线、段落，足够展示 CHANGELOG。
+// 不引入完整 markdown 库，避免增加依赖；内容来自后端 docs/CHANGELOG.md，可信但仍转义。
+function _renderMarkdown(md) {
+  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const lines = (md || '').split(/\r?\n/);
+  let html = '';
+  let inList = false;
+  const closeList = () => { if (inList) { html += '</ul>'; inList = false; } };
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (/^\s*$/.test(line)) { closeList(); continue; }
+    // 标题
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
+    if (h) { closeList(); const lvl = h[1].length; html += `<h${lvl}>${esc(h[2])}</h${lvl}>`; continue; }
+    // 分隔线
+    if (/^---+$/.test(line.trim())) { closeList(); html += '<hr>'; continue; }
+    // 引用块
+    const bq = line.match(/^>\s?(.*)$/);
+    if (bq) { closeList(); html += `<blockquote class="blockquote"><p class="small mb-0 text-muted">${esc(bq[1])}</p></blockquote>`; continue; }
+    // 无序列表
+    const li = line.match(/^[-*]\s+(.*)$/);
+    if (li) { if (!inList) { html += '<ul>'; inList = true; } html += `<li>${esc(li[1])}</li>`; continue; }
+    // 段落
+    closeList();
+    html += `<p>${esc(line)}</p>`;
+  }
+  closeList();
+  // 行内粗体
+  return html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+}
+
+async function showChangelog() {
+  const modal = new bootstrap.Modal($('changelog-modal'));
+  const body = $('changelog-body');
+  body.innerHTML = '<div class="text-center py-4"><div class="spinner-border" role="status"></div></div>';
+  modal.show();
+  try {
+    const data = await api(apiUrl('/api/feedback/changelog'));
+    const md = (data && data.content) || '';
+    if (!md.trim()) {
+      body.innerHTML = '<div class="text-center text-muted py-4"><i class="bi bi-inbox"></i> 暂无更新日志</div>';
+      return;
+    }
+    body.innerHTML = `<div class="changelog-content">${_renderMarkdown(md)}</div>`;
+  } catch (err) {
+    body.innerHTML = `<div class="alert alert-danger">加载更新日志失败: ${err.message}</div>`;
+  }
+}
+
+// 留言板分页状态
+const FB_PAGE_SIZE = 10;
+let _fbPage = 1;
+let _fbTotal = 0;
+let _fbTotalPages = 1;
+
+async function loadFeedbackMessages() {
+  const listEl = $('feedback-list');
+  listEl.innerHTML = '<div class="text-center py-3"><div class="spinner-border spinner-border-sm" role="status"></div></div>';
+  try {
+    const data = await api(apiUrl(`/api/feedback/messages?page=${_fbPage}&page_size=${FB_PAGE_SIZE}`));
+    const msgs = (data && data.messages) || [];
+    _fbTotal = data.total || 0;
+    _fbTotalPages = data.total_pages || 1;
+    _fbPage = data.page || 1;
+    if (!msgs.length) {
+      listEl.innerHTML = '<div class="text-center text-muted py-3"><i class="bi bi-inbox"></i> 暂无留言，快来留下第一条改进建议吧！</div>';
+      renderFbPagination(listEl);
+      return;
+    }
+    const canManage = !!(state.user && state.user.is_admin);
+    let html = msgs.map(m => {
+      const author = _escapeHtml(m.author || '匿名用户');
+      const content = _escapeHtml(m.content || '');
+      const time = formatDate(m.created_at);
+      const delBtn = canManage
+        ? `<button class="btn btn-sm btn-outline-danger fb-del" data-id="${_escapeHtml(m.id)}" title="删除（管理员）"><i class="bi bi-trash"></i></button>`
+        : '';
+      return `<div class="card mb-2">
+        <div class="card-body py-2 px-3">
+          <div class="d-flex justify-content-between align-items-center mb-1">
+            <span class="fw-bold"><i class="bi bi-person-circle text-primary"></i> ${author}</span>
+            <span class="text-muted small">${time}</span>
+          </div>
+          <div class="feedback-content">${content}</div>
+          ${canManage ? `<div class="text-end mt-1">${delBtn}</div>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+    html += renderFbPaginationHtml();
+    listEl.innerHTML = html;
+    // 绑定删除（管理员）
+    listEl.querySelectorAll('.fb-del').forEach(btn => {
+      btn.addEventListener('click', () => deleteFeedbackMessage(btn.dataset.id));
+    });
+    // 绑定分页
+    listEl.querySelectorAll('.fb-page').forEach(btn => {
+      btn.addEventListener('click', () => { _fbPage = parseInt(btn.dataset.page, 10) || 1; loadFeedbackMessages(); });
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="alert alert-danger">加载留言失败: ${err.message}</div>`;
+  }
+}
+
+/** 生成分页控件 HTML（与 MOS 结果表分页风格一致） */
+function renderFbPaginationHtml() {
+  if (_fbTotalPages <= 1) {
+    return `<div class="text-muted small text-center py-1">共 ${_fbTotal} 条留言</div>`;
+  }
+  let html = '<div class="d-flex justify-content-between align-items-center mt-2 flex-wrap gap-2">';
+  html += `<small class="text-muted">第 ${(_fbPage - 1) * FB_PAGE_SIZE + 1}-${Math.min(_fbPage * FB_PAGE_SIZE, _fbTotal)} 条，共 ${_fbTotal} 条</small>`;
+  html += '<nav><ul class="pagination pagination-sm mb-0">';
+  html += `<li class="page-item ${_fbPage === 1 ? 'disabled' : ''}"><a class="page-link fb-page" href="#" data-page="${_fbPage - 1}">‹</a></li>`;
+  const maxP = Math.min(_fbTotalPages, _fbPage + 4);
+  const minP = Math.max(1, _fbPage - 4);
+  for (let p = minP; p <= maxP; p++) {
+    html += `<li class="page-item ${p === _fbPage ? 'active' : ''}"><a class="page-link fb-page" href="#" data-page="${p}">${p}</a></li>`;
+  }
+  html += `<li class="page-item ${_fbPage === _fbTotalPages ? 'disabled' : ''}"><a class="page-link fb-page" href="#" data-page="${_fbPage + 1}">›</a></li>`;
+  html += '</ul></nav>';
+  html += `<small class="text-muted">每页 ${FB_PAGE_SIZE} 条</small>`;
+  html += '</div>';
+  return html;
+}
+
+/** 空列表时仍显示总数提示 */
+function renderFbPagination(listEl) {
+  if (_fbTotal > 0) return;
+  listEl.insertAdjacentHTML('beforeend', `<div class="text-muted small text-center py-1">共 0 条留言</div>`);
+}
+
+async function submitFeedback() {
+  const content = $('feedback-content').value.trim();
+  if (!content) { showToast('请输入留言内容', 'warning'); return; }
+  const author = $('feedback-author').value.trim();
+  const btn = $('feedback-submit-btn');
+  btn.disabled = true;
+  try {
+    await api(apiUrl('/api/feedback/messages'), {
+      method: 'POST',
+      body: { content, author: author || undefined },
+    });
+    $('feedback-content').value = '';
+    $('feedback-char-count').textContent = '0';
+    showToast('留言提交成功，感谢您的反馈！', 'success');
+    _fbPage = 1;  // 新留言后回到第 1 页，让用户立即看到自己的留言
+    loadFeedbackMessages();
+  } catch (err) {
+    showToast('提交失败: ' + err.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deleteFeedbackMessage(msgId) {
+  showConfirm('确定要删除这条留言吗？', async () => {
+    try {
+      await api(apiUrl(`/api/feedback/messages/${msgId}`), { method: 'DELETE' });
+      showToast('删除成功', 'success');
+      loadFeedbackMessages();
+    } catch (err) {
+      showToast('删除失败: ' + err.message, 'error');
+    }
+  });
+}
+
+function initFeedbackPage() {
+  // 字数计数
+  $('feedback-content').addEventListener('input', () => {
+    $('feedback-char-count').textContent = $('feedback-content').value.length;
+  });
+  // 提交
+  $('feedback-submit-btn').addEventListener('click', submitFeedback);
+  // 刷新
+  $('feedback-refresh-btn').addEventListener('click', loadFeedbackMessages);
+}
 
 // 启动轮询
 startPolling();
 
-// ── 测评榜单 ──
 
-async function loadLeaderboard(datasetKey) {
-  const tbody = $('asr-leaderboard-tbody');
-  tbody.innerHTML = '<tr><td colspan="9" class="text-center text-muted py-4">加载中...</td></tr>';
-  try {
-    const data = await api(apiUrl(`/api/asr/leaderboard/${datasetKey}`));
-    leaderboardData = data;
-    renderLeaderboard(data);
-    $('asr-lb-updated').textContent = `更新于 ${data.updated_at || data.updated_at || '-'}`;
-  } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="9" class="text-center text-danger py-4">加载失败: ${e.message}</td></tr>`;
-    console.error('加载榜单失败:', e);
-  }
-}
-
-function renderLeaderboard(data) {
-  const tbody = $('asr-leaderboard-tbody');
-  const entries = data.entries || [];
-  if (entries.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="9" class="text-center text-muted py-4">暂无数据</td></tr>';
-    return;
-  }
-  tbody.innerHTML = '';
-  entries.forEach((e, i) => {
-    const tr = document.createElement('tr');
-    if (i === 0) tr.className = 'table-warning';
-    else if (i === 1) tr.className = 'table-light';
-
-    // 公开基准 CER
-    const baseCer = e.baseline_cer != null ? `${e.baseline_cer.toFixed(2)}%` : '-';
-
-    // 本地最佳 CER（与公开基准对比着色）
-    let localCer = '-';
-    if (e.local_cer != null) {
-      const better = e.baseline_cer != null && e.local_cer < e.baseline_cer;
-      const cls = better ? 'text-success fw-bold' : 'text-danger';
-      localCer = `<span class="${cls}">${e.local_cer.toFixed(2)}%</span>`;
-    }
-
-    // WER / RTF / 句数
-    const localWer = e.local_wer != null ? `${e.local_wer.toFixed(2)}%` : '-';
-    const localRtf = e.local_rtf != null ? e.local_rtf.toFixed(3) : '-';
-    const localUtt = e.local_num_utterances || '-';
-
-    // 来源
-    let source = '-';
-    if (e.local_bench_id) source = `<span class="text-success">本地测评</span>`;
-    if (e.baseline_source) source = e.baseline_source;
-
-    tr.innerHTML = `
-      <td><strong>${i + 1}</strong></td>
-      <td><strong>${e.display_name || e.algorithm}</strong></td>
-      <td class="text-muted small">${e.params || '-'}</td>
-      <td>${baseCer}</td>
-      <td>${localCer}</td>
-      <td>${localWer}</td>
-      <td>${localRtf}</td>
-      <td>${localUtt}</td>
-      <td class="text-muted small" style="max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${(e.baseline_source || '')}">${source}</td>
-    `;
-    tbody.appendChild(tr);
-  });
-}
-
-async function initLeaderboard() {
-  // 加载完整榜单以获取数据集列表
-  try {
-    const full = await api(apiUrl('/api/asr/leaderboard'));
-    const sel = $('asr-lb-dataset');
-    sel.innerHTML = '';
-    const datasets = full.datasets || {};
-    let firstKey = null;
-    Object.entries(datasets).forEach(([key, ds]) => {
-      const opt = document.createElement('option');
-      opt.value = key;
-      opt.textContent = ds.name || key;
-      sel.appendChild(opt);
-      if (!firstKey) firstKey = key;
-    });
-    // 默认选中第一个数据集
-    if (firstKey) {
-      sel.value = firstKey;
-      loadLeaderboard(firstKey);
-    }
-  } catch (e) {
-    console.error('加载榜单失败:', e);
-    $('asr-leaderboard-tbody').innerHTML = '<tr><td colspan="9" class="text-center text-danger py-4">加载榜单失败</td></tr>';
-  }
-
-  // 数据集下拉框切换
-  $('asr-lb-dataset').addEventListener('change', () => {
-    loadLeaderboard($('asr-lb-dataset').value);
-  });
-
-  // 刷新按钮
-  $('asr-lb-refresh-btn').addEventListener('click', async () => {
-    const btn = $('asr-lb-refresh-btn');
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
-    try {
-      await api(apiUrl('/api/asr/leaderboard/refresh'), { method: 'POST' });
-      showToast('榜单已刷新', 'success');
-      loadLeaderboard($('asr-lb-dataset').value);
-    } catch (e) {
-      showToast('刷新失败: ' + e.message, 'error');
-    } finally {
-      btn.disabled = false;
-      btn.innerHTML = '<i class="bi bi-arrow-repeat"></i>';
-    }
-  });
-}
-
-async function loadAsrAlgorithms() {
-  try {
-    const data = await api(apiUrl('/api/asr/algorithms'));
-    asrAlgorithms = data.algorithms || data || [];
-    const sel = $('asr-algorithm-select');
-    sel.innerHTML = '';
-    asrAlgorithms.forEach(a => {
-      const opt = document.createElement('option');
-      opt.value = a.name;
-      opt.textContent = `${a.display_name || a.name}${a.initialized ? ' ✅' : ''}`;
-      sel.appendChild(opt);
-    });
-    if (asrAlgorithms.length > 0) {
-      asrSelectedAlgorithm = asrAlgorithms[0].name;
-      updateAsrAlgoInfo();
-    }
-    // 渲染 benchmark 算法多选
-    renderAsrBenchmarkAlgos();
-    // 同步更新流式转录算法下拉框
-    initStreamingAlgorithms();
-  } catch (e) {
-    console.error('加载ASR算法列表失败:', e);
-  }
-}
-
-function updateAsrAlgoInfo() {
-  const info = $('asr-algorithm-info');
-  const algo = asrAlgorithms.find(a => a.name === asrSelectedAlgorithm);
-  if (algo) {
-    info.innerHTML = `<strong>${algo.display_name || algo.name}</strong> | 架构: ${algo.architecture || '-'} | 参数: ${algo.params || '-'} | AISHELL-1 CER: ${algo.cer_aishell1 || '-'} | ${algo.streaming ? '支持流式' : '非流式'} | ${algo.license || '-'}`;
-  } else {
-    info.textContent = '';
-  }
-}
-
-async function loadAsrDatasets() {
-  try {
-    const data = await api(apiUrl('/api/asr/datasets'));
-    // 后端返回纯数组，兼容可能包裹在 {datasets: [...]} 中的情况
-    asrDatasets = Array.isArray(data) ? data : (data.datasets || []);
-    const sel = $('asr-dataset-select');
-    sel.innerHTML = '';
-    let firstAvailable = null;
-    asrDatasets.forEach(ds => {
-      const opt = document.createElement('option');
-      // 使用注册 key 作为 value，确保与后端 lookup 一致
-      opt.value = ds.key || ds.name;
-      opt.textContent = `${ds.name}${ds.available ? '' : ' (不可用)'} - ${ds.description || ''}`;
-      if (ds.available && !firstAvailable) firstAvailable = ds.key || ds.name;
-      sel.appendChild(opt);
-    });
-    // 自动选中第一个可用的数据集（优先内置测试集）
-    if (firstAvailable) {
-      sel.value = firstAvailable;
-    }
-    // 更新按钮状态
-    updateAsrBenchmarkBtn();
-  } catch (e) {
-    console.error('加载ASR数据集失败:', e);
-  }
-}
-
-function renderAsrBenchmarkAlgos() {
-  const container = $('asr-benchmark-algorithms');
-  container.innerHTML = '';
-  asrAlgorithms.forEach(a => {
-    const col = document.createElement('div');
-    col.className = 'col-md-4 col-lg-3';
-    const checked = asrBenchmarkAlgos.has(a.name) ? 'checked' : '';
-    col.innerHTML = `
-      <div class="form-check">
-        <input class="form-check-input asr-bench-algo" type="checkbox" value="${a.name}" id="asr-ba-${a.name}" ${checked}>
-        <label class="form-check-label" for="asr-ba-${a.name}">
-          ${a.display_name || a.name} <small class="text-muted">(${a.params || '?'})</small>
-        </label>
-      </div>`;
-    container.appendChild(col);
-  });
-  // 绑定事件
-  container.querySelectorAll('.asr-bench-algo').forEach(cb => {
-    cb.addEventListener('change', () => {
-      if (cb.checked) asrBenchmarkAlgos.add(cb.value);
-      else asrBenchmarkAlgos.delete(cb.value);
-      updateAsrBenchmarkBtn();
-    });
-  });
-  // 渲染完成后刷新按钮状态（此时数据集可能已加载）
-  updateAsrBenchmarkBtn();
-}
-
-function updateAsrBenchmarkBtn() {
-  const dataset = $('asr-dataset-select').value;
-  $('asr-benchmark-btn').disabled = asrBenchmarkAlgos.size === 0 || !dataset;
-}
-
-function initAsrPage() {
-  // 初始化榜单
-  initLeaderboard();
-
-  // 算法选择
-  $('asr-algorithm-select').addEventListener('change', e => {
-    asrSelectedAlgorithm = e.target.value;
-    updateAsrAlgoInfo();
-  });
-
-  // 数据集选择变更时更新按钮状态
-  $('asr-dataset-select').addEventListener('change', updateAsrBenchmarkBtn);
-
-  // 文件上传（input 已通过 CSS 透明覆盖 zone，用户直接点 input，禁止重复触发）
-  const zone = $('asr-upload-zone');
-  const input = $('asr-file-input');
-  zone.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('drag-over'); });
-  zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
-  zone.addEventListener('drop', e => {
-    e.preventDefault(); zone.classList.remove('drag-over');
-    if (e.dataTransfer.files.length) { asrFile = e.dataTransfer.files[0]; updateAsrFileInfo(); }
-  });
-  input.addEventListener('change', () => { if (input.files.length) { asrFile = input.files[0]; updateAsrFileInfo(); } });
-
-  // 提交识别
-  $('asr-submit-btn').addEventListener('click', submitAsrRecognition);
-
-  // 提交benchmark
-  $('asr-benchmark-btn').addEventListener('click', submitAsrBenchmark);
-
-  // 初始化流式转录
-  initStreamingTranscription();
-}
-
-function updateAsrFileInfo() {
-  if (!asrFile) return;
-  $('asr-file-info').classList.remove('d-none');
-  $('asr-file-name').textContent = asrFile.name;
-  $('asr-file-size').textContent = formatSize(asrFile.size);
-  $('asr-submit-btn').disabled = false;
-}
-
-async function submitAsrRecognition() {
-  if (!asrFile || !asrSelectedAlgorithm) { showToast('请选择算法和音频文件', 'warning'); return; }
-  const btn = $('asr-submit-btn');
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> 识别中...';
-
-  try {
-    const fd = new FormData();
-    fd.append('audio_file', asrFile);
-    fd.append('algorithm', asrSelectedAlgorithm);
-    fd.append('language', 'zh');
-
-    const refText = $('asr-reference-text').value.trim();
-    if (refText) fd.append('reference_text', refText);
-
-    const data = await api(apiUrl('/api/asr/transcribe'), { method: 'POST', formData: true, body: fd });
-    const taskId = data.task_id;
-
-    // 轮询任务状态
-    pollAsrTask(taskId);
-  } catch (e) {
-    showToast('识别失败: ' + e.message, 'error');
-    btn.disabled = false;
-    btn.innerHTML = '<i class="bi bi-play-fill"></i> <span>开始识别</span>';
-  }
-}
-
-async function pollAsrTask(taskId) {
-  const poll = async () => {
-    try {
-      const data = await api(apiUrl(`/api/asr/tasks/${taskId}`));
-      if (data.status === 'completed') {
-        showAsrResult(data);
-        $('asr-submit-btn').disabled = false;
-        $('asr-submit-btn').innerHTML = '<i class="bi bi-play-fill"></i> <span>开始识别</span>';
-        return;
-      } else if (data.status === 'failed') {
-        showToast('识别失败: ' + (data.error || '未知错误'), 'error');
-        $('asr-submit-btn').disabled = false;
-        $('asr-submit-btn').innerHTML = '<i class="bi bi-play-fill"></i> <span>开始识别</span>';
-        return;
-      }
-      setTimeout(poll, 2000);
-    } catch (e) {
-      setTimeout(poll, 3000);
-    }
-  };
-  poll();
-}
-
-function showAsrResult(taskData) {
-  const section = $('asr-result-section');
-  const content = $('asr-result-content');
-  section.classList.remove('d-none');
-
-  const r = taskData.result || {};
-  let html = `<div class="mb-3"><strong>识别文本:</strong> <span class="fs-5">${r.text || '-'}</span></div>`;
-  html += `<div class="row g-2 mb-3">`;
-  html += `<div class="col-md-3"><div class="stat-card"><div class="stat-value">${r.rtf?.toFixed(3) || '-'}</div><div class="stat-label">RTF</div></div></div>`;
-  html += `<div class="col-md-3"><div class="stat-card"><div class="stat-value">${r.processing_time?.toFixed(2) || '-'}s</div><div class="stat-label">耗时</div></div></div>`;
-  html += `<div class="col-md-3"><div class="stat-card"><div class="stat-value">${r.confidence ? (r.confidence * 100).toFixed(1) + '%' : '-'}</div><div class="stat-label">置信度</div></div></div>`;
-  html += `<div class="col-md-3"><div class="stat-card"><div class="stat-value">${r.language || '-'}</div><div class="stat-label">语言</div></div></div>`;
-  html += `</div>`;
-
-  if (taskData.cer !== undefined && taskData.cer !== null) {
-    html += `<div class="alert alert-info">CER (字错误率): <strong>${(taskData.cer * 100).toFixed(2)}%</strong></div>`;
-  }
-
-  if (r.segments && r.segments.length > 0) {
-    html += `<h6>分段结果</h6><div class="table-responsive"><table class="table table-sm table-striped"><thead><tr><th>起始</th><th>结束</th><th>文本</th></tr></thead><tbody>`;
-    r.segments.forEach(s => {
-      html += `<tr><td>${s.start?.toFixed(2)}s</td><td>${s.end?.toFixed(2)}s</td><td>${s.text}</td></tr>`;
-    });
-    html += `</tbody></table></div>`;
-  }
-
-  content.innerHTML = html;
-}
-
-async function submitAsrBenchmark() {
-  if (asrBenchmarkAlgos.size === 0) { showToast('请至少选择一个算法', 'warning'); return; }
-  const dataset = $('asr-dataset-select').value;
-  const maxSamples = parseInt($('asr-max-samples').value) || 100;
-
-  const btn = $('asr-benchmark-btn');
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> 评测中...';
-
-  $('asr-benchmark-progress').classList.remove('d-none');
-  $('asr-benchmark-result').classList.add('d-none');
-
-  try {
-    const data = await api(apiUrl('/api/asr/benchmark/run'), {
-      method: 'POST',
-      body: {
-        algorithms: Array.from(asrBenchmarkAlgos),
-        dataset: dataset,
-        max_samples: maxSamples,
-      },
-    });
-
-    const benchId = data.bench_id;
-    // 缓存命中：后端已返回完整结果，直接展示
-    if (data.cached) {
-      showToast('该配置已有测评结果，直接加载', 'info');
-      showAsrBenchmarkResult(data);
-      btn.disabled = false;
-      btn.innerHTML = '<i class="bi bi-speedometer2"></i> <span>开始评测</span>';
-      $('asr-benchmark-progress').classList.add('d-none');
-      return;
-    }
-    pollAsrBenchmark(benchId);
-  } catch (e) {
-    showToast('启动评测失败: ' + e.message, 'error');
-    btn.disabled = false;
-    btn.innerHTML = '<i class="bi bi-speedometer2"></i> <span>开始评测</span>';
-  }
-}
-
-async function pollAsrBenchmark(benchId) {
-  const poll = async () => {
-    try {
-      const data = await api(apiUrl(`/api/asr/benchmark/${benchId}`));
-      $('asr-bench-bar').style.width = data.progress + '%';
-      $('asr-bench-progress-text').textContent = data.progress.toFixed(0) + '%';
-      $('asr-bench-status').textContent = data.status === 'running' ? '评测中...' : data.status;
-
-      if (data.status === 'completed') {
-        $('asr-benchmark-progress').classList.add('d-none');
-        showAsrBenchmarkResult(data);
-        $('asr-benchmark-btn').disabled = false;
-        $('asr-benchmark-btn').innerHTML = '<i class="bi bi-speedometer2"></i> <span>开始评测</span>';
-        return;
-      } else if (data.status === 'failed') {
-        showToast('评测失败', 'error');
-        $('asr-benchmark-btn').disabled = false;
-        $('asr-benchmark-btn').innerHTML = '<i class="bi bi-speedometer2"></i> <span>开始评测</span>';
-        return;
-      }
-      setTimeout(poll, 3000);
-    } catch (e) {
-      setTimeout(poll, 5000);
-    }
-  };
-  poll();
-}
-
-function showAsrBenchmarkResult(benchData) {
-  $('asr-benchmark-result').classList.remove('d-none');
-
-  // 排名表
-  const ranking = [];
-  for (const [name, result] of Object.entries(benchData.results || {})) {
-    ranking.push({ name, ...result.metrics });
-  }
-  ranking.sort((a, b) => (a.cer ?? 999) - (b.cer ?? 999));
-
-  let rankHtml = '<table class="table table-striped table-hover"><thead><tr><th>排名</th><th>算法</th><th>CER</th><th>WER</th><th>RTF</th><th>评测句数</th></tr></thead><tbody>';
-  ranking.forEach((r, i) => {
-    const cls = i === 0 ? 'table-warning' : i === 1 ? 'table-light' : '';
-    rankHtml += `<tr class="${cls}"><td>${i + 1}</td><td>${r.name || '-'}</td><td>${(r.cer * 100).toFixed(2)}%</td><td>${(r.wer * 100).toFixed(2)}%</td><td>${r.rtf?.toFixed(3) || '-'}</td><td>${r.num_utterances || '-'}</td></tr>`;
-  });
-  rankHtml += '</tbody></table>';
-  $('asr-ranking-table').innerHTML = rankHtml;
-
-  // 详细指标
-  let detailHtml = '';
-  for (const [name, result] of Object.entries(benchData.results || {})) {
-    const m = result.metrics || {};
-    detailHtml += `<div class="card mb-2"><div class="card-body"><h6>${name}</h6>`;
-    detailHtml += `<div class="row g-2">`;
-    detailHtml += `<div class="col"><div class="stat-card"><div class="stat-value">${(m.cer * 100).toFixed(2)}%</div><div class="stat-label">CER</div></div></div>`;
-    detailHtml += `<div class="col"><div class="stat-card"><div class="stat-value">${(m.wer * 100).toFixed(2)}%</div><div class="stat-label">WER</div></div></div>`;
-    detailHtml += `<div class="col"><div class="stat-card"><div class="stat-value">${m.rtf?.toFixed(3) || '-'}</div><div class="stat-label">RTF</div></div></div>`;
-    detailHtml += `<div class="col"><div class="stat-card"><div class="stat-value">${m.processing_time?.toFixed(1) || '-'}s</div><div class="stat-label">总耗时</div></div></div>`;
-    detailHtml += `</div>`;
-    if (result.errors && result.errors.length > 0) {
-      detailHtml += `<div class="text-danger small mt-2">错误: ${result.errors.slice(0, 3).join('; ')}</div>`;
-    }
-    detailHtml += `</div></div>`;
-  }
-  $('asr-detail-metrics').innerHTML = detailHtml;
-}
-
-// ==================== ASR 流式转录 ====================
-let _streamingWs = null;        // WebSocket连接
-let _streamingAudioCtx = null;  // AudioContext
-let _streamingMediaStream = null;  // 麦克风MediaStream
-let _streamingProcessor = null;    // ScriptProcessorNode
-let _streamingTimer = null;        // 计时器
-let _streamingStartTime = 0;       // 开始时间
-let _streamingText = '';           // 累积文本
-let _streamingRenderId = null;     // requestAnimationFrame ID（按帧合并渲染）
-let _streamingLastRendered = '';   // 上次实际渲染的文本（避免重复 DOM 操作）
-let _streamingHeartbeat = null;    // WebSocket 心跳定时器（应用层保活）
-let _streamingErrorShown = false;  // 防止 onclose 覆盖 handleStreamingMessage 的错误信息
-
-function initStreamingTranscription() {
-  $('streaming-start-btn').addEventListener('click', startStreaming);
-  $('streaming-stop-btn').addEventListener('click', stopStreaming);
-
-  // 初始化流式转录算法下拉框
-  initStreamingAlgorithms();
-  $('streaming-algorithm-select').addEventListener('change', updateStreamingAlgoInfo);
-}
-
-function initStreamingAlgorithms() {
-  const sel = $('streaming-algorithm-select');
-  if (!sel) return;
-
-  // 从已加载的ASR算法列表中筛选支持流式的算法
-  const streamingAlgos = asrAlgorithms.filter(a => a.streaming);
-  sel.innerHTML = '';
-
-  if (streamingAlgos.length === 0) {
-    sel.innerHTML = '<option value="">暂无可用流式算法</option>';
-    return;
-  }
-
-  streamingAlgos.forEach(a => {
-    const opt = document.createElement('option');
-    opt.value = a.name;
-    opt.textContent = `${a.display_name || a.name}${a.initialized ? ' ✅' : ''}`;
-    sel.appendChild(opt);
-  });
-
-  // 默认选中第一个
-  updateStreamingAlgoInfo();
-}
-
-function updateStreamingAlgoInfo() {
-  const sel = $('streaming-algorithm-select');
-  const info = $('streaming-algorithm-info');
-  if (!sel || !info) return;
-
-  const name = sel.value;
-  const algo = asrAlgorithms.find(a => a.name === name);
-  if (algo) {
-    info.innerHTML = `<strong>${algo.display_name || algo.name}</strong> | 架构: ${algo.architecture || '-'} | 参数: ${algo.params || '-'} | ${algo.languages ? '语言: ' + algo.languages.join(', ') : ''}`;
-  } else {
-    info.textContent = '';
-  }
-}
-
-function streamingLog(msg) {
-  const ts = new Date().toLocaleTimeString();
-  const line = `[${ts}] ${msg}`;
-  console.log(line);
-  const el = document.getElementById('streaming-log');
-  if (el) {
-    el.textContent += line + '\n';
-    el.scrollTop = el.scrollHeight;
-  }
-}
-
-function getWsBaseUrl() {
-  // 从当前页面URL推导WebSocket地址
-  const loc = window.location;
-  const protocol = loc.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${loc.host}`;
-}
-
-async function startStreaming() {
-  const startBtn = $('streaming-start-btn');
-  const stopBtn = $('streaming-stop-btn');
-  const statusDiv = $('streaming-status');
-  const textDiv = $('streaming-text');
-  const errorDiv = $('streaming-error');
-  const algoSelect = $('streaming-algorithm-select');
-
-  // 获取选中的算法
-  const selectedAlgorithm = algoSelect ? algoSelect.value : '';
-  if (!selectedAlgorithm) {
-    showStreamingError('请先选择转录算法');
-    return;
-  }
-
-  // 重置状态
-  _streamingText = '';
-  errorDiv.classList.add('d-none');
-
-  // 检查安全上下文（getUserMedia 需要 HTTPS 或 localhost）
-  if (!window.isSecureContext) {
-    showStreamingError(
-      '麦克风访问需要安全上下文（HTTPS 或 localhost）。' +
-      '请使用 https:// 访问页面，或通过 localhost 访问。'
-    );
-    return;
-  }
-
-  // 检查浏览器是否支持 getUserMedia
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showStreamingError('当前浏览器不支持麦克风采集，请使用 Chrome/Edge 最新版');
-    return;
-  }
-
-  textDiv.innerHTML = '<span class="text-muted">请求麦克风权限...</span>';
-  _streamingErrorShown = false;  // 重置错误状态
-
-  try {
-    // 1. 获取麦克风权限
-    _streamingMediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        sampleRate: 16000,
-        echoCancellation: true,
-        noiseSuppression: true,
-      }
-    });
-    streamingLog('麦克风权限已获取, tracks: ' + _streamingMediaStream.getTracks().length);
-
-    // 2. 建立 WebSocket 连接
-    const wsUrl = `${getWsBaseUrl()}/api/asr/streaming-ws`;
-    streamingLog('连接 WebSocket: ' + wsUrl);
-    _streamingWs = new WebSocket(wsUrl);
-
-    _streamingWs.onopen = async () => {
-      streamingLog('WebSocket 已连接');
-      // 发送配置
-      const configMsg = JSON.stringify({
-        type: 'config',
-        algorithm: selectedAlgorithm,
-        language: 'zh',
-      });
-      _streamingWs.send(configMsg);
-      streamingLog('已发送配置: ' + configMsg);
-
-      // 启动应用层心跳（15s 间隔），防止代理层超时断连
-      // 注意：数据流本身（每 128ms 一个音频块）就是心跳，
-      // 此心跳仅在音频暂停时兜底
-      _streamingHeartbeat = setInterval(() => {
-        if (_streamingWs && _streamingWs.readyState === WebSocket.OPEN) {
-          _streamingWs.send(JSON.stringify({ type: 'ping' }));
-        }
-      }, 15000);
-    };
-
-    _streamingWs.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        streamingLog('收到消息: ' + data.type + ' ' + JSON.stringify(data).substring(0, 200));
-        handleStreamingMessage(data);
-      } catch (parseErr) {
-        streamingLog('消息解析失败: ' + parseErr.message + ' raw=' + String(event.data).substring(0, 100));
-      }
-    };
-
-    _streamingWs.onerror = (e) => {
-      streamingLog('WebSocket 错误');
-      // 清理录音状态（计时器、音频采集），避免 UI 假死
-      cleanupStreaming();
-      // 恢复 UI
-      $('streaming-start-btn').disabled = false;
-      $('streaming-stop-btn').disabled = true;
-      const algoSelect = $('streaming-algorithm-select');
-      if (algoSelect) algoSelect.disabled = false;
-      $('streaming-status').classList.add('d-none');
-      showStreamingError('WebSocket连接错误');
-    };
-
-    _streamingWs.onclose = (e) => {
-      streamingLog('WebSocket 关闭, code=' + e.code + ' reason=' + e.reason);
-      // 1005 = 未收到关闭帧（异常断开：进程崩溃/网络中断/代理超时）
-      // 1000 = 正常关闭, 1001 = 离开页面
-      const abnormalClose = (e.code !== 1000 && e.code !== 1001);
-      if (abnormalClose && _streamingMediaStream) {
-        // 清理录音状态
-        cleanupStreaming();
-        // 恢复 UI
-        $('streaming-start-btn').disabled = false;
-        $('streaming-stop-btn').disabled = true;
-        const algoSelect = $('streaming-algorithm-select');
-        if (algoSelect) algoSelect.disabled = false;
-        $('streaming-status').classList.add('d-none');
-        const msg = e.code === 1005
-          ? 'WebSocket连接异常断开（可能代理超时或服务端异常），请重试'
-          : `WebSocket连接已断开 (code=${e.code})`;
-        showStreamingError(msg);
-      }
-    };
-
-    // 等待 ready 消息（由 handleStreamingMessage 处理）
-    // 稍后启动音频采集
-    await new Promise(r => setTimeout(r, 500));
-
-    // 3. 启动音频采集
-    _streamingAudioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-    streamingLog('AudioContext 创建, sampleRate=' + _streamingAudioCtx.sampleRate);
-    const source = _streamingAudioCtx.createMediaStreamSource(_streamingMediaStream);
-
-    // 使用 ScriptProcessorNode 采集 PCM 数据
-    // bufferSize=4096 对应约 256ms @16kHz（平衡延迟与消息开销）
-    _streamingProcessor = _streamingAudioCtx.createScriptProcessor(4096, 1, 1);
-
-    let _chunkCount = 0;
-    _streamingProcessor.onaudioprocess = (e) => {
-      if (!_streamingWs || _streamingWs.readyState !== WebSocket.OPEN) return;
-
-      try {
-        const float32Data = e.inputBuffer.getChannelData(0);
-        // float32 -> int16 PCM
-        const int16Data = new Int16Array(float32Data.length);
-        for (let i = 0; i < float32Data.length; i++) {
-          const s = Math.max(-1, Math.min(1, float32Data[i]));
-          int16Data[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-        }
-        _streamingWs.send(int16Data.buffer);
-        _chunkCount++;
-        if (_chunkCount % 20 === 1) {
-          streamingLog('已发送 ' + _chunkCount + ' 个音频块, ' + int16Data.length + ' 采样点, ' + int16Data.buffer.byteLength + ' 字节');
-        }
-      } catch (sendErr) {
-        streamingLog('发送音频块失败: ' + sendErr.message);
-        // WebSocket 发送失败时主动清理
-        cleanupStreaming();
-        $('streaming-start-btn').disabled = false;
-        $('streaming-stop-btn').disabled = true;
-        const algoSelect = $('streaming-algorithm-select');
-        if (algoSelect) algoSelect.disabled = false;
-        $('streaming-status').classList.add('d-none');
-        showStreamingError('音频发送失败: ' + sendErr.message);
-      }
-    };
-
-    source.connect(_streamingProcessor);
-    _streamingProcessor.connect(_streamingAudioCtx.destination);
-
-    // 防止竞态：如果在 setup 期间 WebSocket 已断开，不更新 UI 为录音状态
-    if (!_streamingWs || _streamingWs.readyState !== WebSocket.OPEN) {
-      streamingLog('WebSocket 在 setup 期间已断开，放弃启动录音');
-      cleanupStreaming();
-      showStreamingError('WebSocket连接失败，请重试');
-      return;
-    }
-
-    // 更新 UI
-    startBtn.disabled = true;
-    stopBtn.disabled = false;
-    if (algoSelect) algoSelect.disabled = true;
-    statusDiv.classList.remove('d-none');
-    _streamingStartTime = Date.now();
-    _streamingTimer = setInterval(updateStreamingTimer, 1000);
-    textDiv.innerHTML = '<span class="text-muted">等待识别结果...</span>';
-
-  } catch (e) {
-    showStreamingError(`启动失败: ${e.message}`);
-    cleanupStreaming();
-  }
-}
-
-function stopStreaming() {
-  // 立即停止计时器
-  if (_streamingTimer) { clearInterval(_streamingTimer); _streamingTimer = null; }
-
-  // 立即更新UI状态
-  $('streaming-stop-btn').disabled = true;
-  const indicator = $('streaming-indicator');
-  if (indicator) {
-    indicator.classList.remove('bg-danger', 'pulse');
-    indicator.classList.add('bg-warning');
-    indicator.innerHTML = '<i class="bi bi-hourglass-split"></i> 处理中...';
-  }
-  $('streaming-text').innerHTML = '<span class="text-muted">正在生成最终结果...</span>';
-
-  // 发送 finish 指令
-  if (_streamingWs && _streamingWs.readyState === WebSocket.OPEN) {
-    _streamingWs.send(JSON.stringify({ type: 'finish' }));
-  }
-  // 等待 final 消息后清理（由 handleStreamingMessage 处理）
-  // 设置超时保护
-  setTimeout(() => {
-    cleanupStreaming();
-    $('streaming-start-btn').disabled = false;
-    const algoSelect = $('streaming-algorithm-select');
-    if (algoSelect) algoSelect.disabled = false;
-    $('streaming-status').classList.add('d-none');
-  }, 5000);
-}
-
-function handleStreamingMessage(data) {
-  const textDiv = $('streaming-text');
-  const startBtn = $('streaming-start-btn');
-  const stopBtn = $('streaming-stop-btn');
-
-  switch (data.type) {
-    case 'ready':
-      textDiv.innerHTML = '<span class="text-muted">录音中，请说话...</span>';
-      break;
-
-    case 'partial':
-      // 去抖逻辑：通过最长公共前缀(LCP)区分稳定文本和待确认文本
-      // 按帧合并渲染：多个 partial 在同一帧内到达时只渲染最后一次
-      {
-        const newText = data.text || '';
-        _streamingText = newText;
-        scheduleStreamingRender(textDiv);
-      }
-      break;
-
-    case 'final':
-      // 最终结果
-      _streamingText = data.text || '';
-      textDiv.innerHTML = escapeHtml(_streamingText);
-      cleanupStreaming();
-      startBtn.disabled = false;
-      stopBtn.disabled = true;
-      // 恢复算法选择框
-      const algoSelect = $('streaming-algorithm-select');
-      if (algoSelect) algoSelect.disabled = false;
-      // 恢复录音指示灯
-      const indicator = $('streaming-indicator');
-      if (indicator) {
-        indicator.classList.remove('bg-warning');
-        indicator.classList.add('bg-danger', 'pulse');
-        indicator.innerHTML = '<i class="bi bi-record-fill"></i> 录音中';
-      }
-      $('streaming-status').classList.add('d-none');
-      showToast('实时转录完成', 'success');
-      break;
-
-    case 'error':
-      showStreamingError(data.message || '未知错误');
-      cleanupStreaming();
-      break;
-
-    case 'pong':
-      // 心跳回复，静默忽略
-      break;
-  }
-}
-
-function updateStreamingTimer() {
-  const elapsed = Math.floor((Date.now() - _streamingStartTime) / 1000);
-  const m = Math.floor(elapsed / 60);
-  const s = elapsed % 60;
-  $('streaming-time').textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function scheduleStreamingRender(textDiv) {
-  // 按帧合并渲染：同一帧内的多次 partial 只触发一次 DOM 更新
-  if (_streamingRenderId !== null) return;  // 已有待执行的渲染，跳过
-  _streamingRenderId = requestAnimationFrame(() => {
-    _streamingRenderId = null;
-    const newText = _streamingText;
-    // 文本没变化就不动 DOM
-    if (newText === _streamingLastRendered) return;
-    const prevText = _streamingLastRendered;
-    _streamingLastRendered = newText;
-
-    // 用上次渲染的文本计算 LCP
-    let commonLen = 0;
-    const minLen = Math.min(prevText.length, newText.length);
-    while (commonLen < minLen && prevText[commonLen] === newText[commonLen]) {
-      commonLen++;
-    }
-
-    const stablePart = newText.substring(0, commonLen);
-    const unstablePart = newText.substring(commonLen);
-
-    if (unstablePart) {
-      textDiv.innerHTML = `<span class="streaming-stable">${escapeHtml(stablePart)}</span><span class="streaming-unstable">${escapeHtml(unstablePart)}</span><span class="streaming-cursor">|</span>`;
-    } else if (stablePart) {
-      textDiv.innerHTML = `<span class="streaming-stable">${escapeHtml(stablePart)}</span><span class="streaming-cursor">|</span>`;
-    } else {
-      textDiv.innerHTML = '<span class="streaming-cursor">|</span>';
-    }
-  });
-}
-
-function showStreamingError(msg) {
-  // 防止 onclose 覆盖 handleStreamingMessage 的实际错误
-  if (_streamingErrorShown) return;
-  _streamingErrorShown = true;
-  const errorDiv = $('streaming-error');
-  const errorMsg = $('streaming-error-msg');
-  errorDiv.classList.remove('d-none');
-  errorMsg.textContent = msg;
-  $('streaming-start-btn').disabled = false;
-  $('streaming-stop-btn').disabled = true;
-  const algoSelect = $('streaming-algorithm-select');
-  if (algoSelect) algoSelect.disabled = false;
-  $('streaming-status').classList.add('d-none');
-}
-
-function cleanupStreaming() {
-  // 取消待执行的渲染
-  if (_streamingRenderId !== null) { cancelAnimationFrame(_streamingRenderId); _streamingRenderId = null; }
-  _streamingLastRendered = '';
-  // 停止计时
-  if (_streamingTimer) { clearInterval(_streamingTimer); _streamingTimer = null; }
-  // 停止心跳
-  if (_streamingHeartbeat) { clearInterval(_streamingHeartbeat); _streamingHeartbeat = null; }
-
-  // 关闭音频采集
-  if (_streamingProcessor) { _streamingProcessor.disconnect(); _streamingProcessor = null; }
-  if (_streamingAudioCtx) { _streamingAudioCtx.close().catch(() => {}); _streamingAudioCtx = null; }
-  if (_streamingMediaStream) {
-    _streamingMediaStream.getTracks().forEach(t => t.stop());
-    _streamingMediaStream = null;
-  }
-
-  // 关闭 WebSocket
-  if (_streamingWs) {
-    if (_streamingWs.readyState === WebSocket.OPEN) {
-      _streamingWs.close();
-    }
-    _streamingWs = null;
-  }
-}
-
-function escapeHtml(text) {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
-}
+// 暴露给 diagnosis.js 等其它脚本使用（跨文件作用域）
+window.getAudioToken = getAudioToken;

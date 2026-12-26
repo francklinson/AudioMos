@@ -1,6 +1,7 @@
 # AudioMOS 项目依赖
 # 安装命令: pip install -r requirements.txt
-# 离线部署: pip install -r requirements.txt --no-index --find-links ./offline_packages/
+# 注意: 仓库不含 offline_packages/ 目录，--no-index 离线安装不适用于本文件全部条目
+# （SAM-Audio Judge 段依赖见下方注释）
 
 # ===== Web框架 =====
 fastapi==0.104.1
@@ -33,59 +34,38 @@ torchaudio==2.8.0+cu128
 onnxruntime-gpu
 timm
 
-# ===== 语音识别 (ASR) — 共用框架 =====
-transformers              # Whisper / VibeVoice / Step-Audio / Qwen3-ASR 回退加载
-huggingface-hub           # HuggingFace 模型下载
-modelscope                # ModelScope 模型下载（国内加速）
-
-# ===== ASR: Paraformer / SenseVoice / Fun-ASR-Nano =====
-# 模型: FunAudioLLM/paraformer-large, FunAudioLLM/SenseVoiceSmall,
-#       FunAudioLLM/Fun-ASR-Nano-2512 (800M LLM-based)
-# 大小: 849MB / 904MB / 2.0GB
-# 流式: Paraformer ✅模拟, Fun-ASR-Nano ✅模拟, SenseVoice ❌
-funasr
-
-# ===== ASR: WeNet U2++ =====
-# 模型: wenet-e2e/wenet (本地 models/asr/wenet-u2pp/，需包含 train.yaml)
-# 大小: ~530MB | 流式: ✅模拟 (chunk_size_sec=1.0s) | 预加载
-# WeNet 也可从本地安装: pip install -e app/algorithms/wenet
-wenet
+# ===== 语音识别 (WeNet) =====
+# WeNet 需从本地安装: pip install -e app/algorithms/wenet
 jieba
 
-# ===== ASR: Whisper Large-v3 Turbo =====
-# 模型: openai/whisper-large-v3-turbo | 大小: ~1.6GB | 流式: ❌
-# 支持 .pt (openai-whisper) 和 .safetensors (transformers) 两种格式
-openai-whisper
-
-# ===== ASR: Qwen3-ASR-1.7B ⭐流式核心 =====
-# 模型: Qwen/Qwen3-ASR-1.7B | 大小: ~4.4GB | 流式: ✅vLLM真流式
-# 双后端: vLLM (真流式, ~19GB显存) / transformers (模拟流式, ~6GB显存)
-# 非流式: pip install qwen-asr
-# 流式转录: pip install qwen-asr[vllm]
-qwen-asr
-vllm==0.10.2
-
-# ===== ASR: FireRedASR2-AED (1.1B) =====
-# 模型: FireRedTeam/FireRedASR2-AED | 大小: ~4.5GB | 流式: ❌
-# 二选一: pip install fireredasr2s (官方) 或 pip install fasr-asr-firered (社区)
-# fireredasr2s
-
-# ===== ASR: Step-Audio-2-mini =====
-# 模型: stepfun-ai/Step-Audio-2-mini | 流式: ❌
-# 二选一: pip install step-audio (官方) 或 transformers 回退
-# step-audio
-
-# ===== ASR: VibeVoice-ASR (7B) =====
-# 模型: microsoft/VibeVoice-ASR-HF | 流式: ❌
-# 二选一: pip install vibevoice-asr (官方) 或 transformers 回退 (支持4bit量化)
-# vibevoice-asr
-
-# ===== 模型框架（其他算法共用） =====
+# ===== 模型框架 =====
+modelscope
 speechbrain
+transformers
+huggingface-hub
 
 # ===== MOS评分 =====
 scoreq
 nisqa
+
+# ===== SAM-Audio Judge（恒等口径无参考评分，约 6GB 权重）=====
+# 权重放 models/sam_audio_judge/（model.safetensors + config/tokenizer，来自
+# ml-resources/sam_audio-judge 镜像）；代码依赖三处本地路径（环境变量可覆盖：
+# SAM_JUDGE_PERCEPTION_MODELS / SAM_JUDGE_DACVAE）
+# 本段依赖已在当前部署的 .venv 中装好；新机器安装顺序：
+#   1) 先装与 CUDA 匹配的 torch（cu128），再装 xformers==0.0.32.post2
+#      （必须从 https://download.pytorch.org/whl/cu128 装，勿让它替换 torch）
+#   2) 再装其余依赖；torchcodec 必须 0.7.0（更高版本有 undefined symbol 坑）
+#   3) sam_audio 等三处代码路径见上（SAM_AUDIO_REPO 等环境变量）
+xformers==0.0.32.post2
+torchcodec==0.7.0
+torchdiffeq
+descript-audiotools
+flatten_dict
+julius
+einops
+ffmpy
+randomname
 
 # ===== 音频对齐 =====
 dtw-python

@@ -63,7 +63,11 @@ def init_cuda_from_config():
 
     # CUDA设备配置
     # 优先级: 环境变量 CUDA_VISIBLE_DEVICES > config.yaml cuda.device_id > 默认不设置
+    # 注意: 仅当用户显式配置 device_id 且未启用多卡策略时才掩码到单卡。
+    # 多卡自动使用策略（multi_gpu_enabled）下不掩码，保留全部GPU可见，
+    # 由 GPUDeviceManager 在任务级按空闲显存选择最闲卡并 set_device。
     _cuda_device_id = None
+    _multi_gpu_enabled = False
     _config_paths = [
         os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "config", "config.yaml"),
         os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "config.yaml"),
@@ -77,11 +81,16 @@ def init_cuda_from_config():
                 _cuda_cfg = _config.get('cuda', {})
                 if _cuda_cfg.get('enabled', True):
                     _cuda_device_id = _cuda_cfg.get('device_id', None)
+                    _multi_gpu_enabled = _cuda_cfg.get('multi_gpu_enabled', False)
                 break
             except Exception:
                 pass
 
-    if _cuda_device_id is not None and 'CUDA_VISIBLE_DEVICES' not in os.environ:
+    # 仅在未启用多卡策略时才把进程掩码到单卡；
+    # 启用多卡策略时保留全部GPU可见，由任务级 set_device 选择
+    if (_cuda_device_id is not None
+            and not _multi_gpu_enabled
+            and 'CUDA_VISIBLE_DEVICES' not in os.environ):
         os.environ['CUDA_VISIBLE_DEVICES'] = str(_cuda_device_id)
 
     # 启用cuDNN
@@ -90,12 +99,19 @@ def init_cuda_from_config():
     # 初始化CUDA上下文
     try:
         if torch.cuda.is_available():
-            _ = torch.zeros(1).cuda()
             _device_count = torch.cuda.device_count()
+            # 仅在真正多卡且启用多卡策略时不在启动时绑定某张卡，
+            # 避免提前占用单卡显存（由任务级 set_device 选择）；
+            # 单卡场景下初始化默认设备上下文
+            _truly_multi_gpu = _multi_gpu_enabled and _device_count > 1
+            if not _truly_multi_gpu:
+                _ = torch.zeros(1).cuda()
             _device_name = torch.cuda.get_device_name(0)
             _cudnn_version = torch.backends.cudnn.version()
             _cudnn_status = "启用" if torch.backends.cudnn.enabled else "禁用"
-            print(f"✓ CUDA初始化完成: {_device_name} (共{_device_count}个GPU, cuDNN{_cudnn_status}, 版本{_cudnn_version})")
+            _mode = "多卡自动选择" if _truly_multi_gpu else "单卡"
+            print(f"✓ CUDA初始化完成(模式={_mode}): {_device_name} "
+                  f"(共{_device_count}个GPU, cuDNN{_cudnn_status}, 版本{_cudnn_version})")
     except Exception as e:
         print(f"⚠️ CUDA初始化警告: {e}")
 
@@ -121,6 +137,31 @@ try:
 except ImportError as e:
     UTMOS_AVAILABLE = False
     print(f"警告: utmos_score未导入，UTMOS评分将不可用 - {e}")
+
+# 导入 SAM-Audio Judge（恒等口径无参考评分，约 6GB 权重按需加载）
+sys.path.insert(0, os.path.join(_ALGORITHMS_DIR, 'sam_judge'))
+try:
+    from sam_judge_score import SamJudgeScore, SAM_JUDGE_AVAILABLE
+except ImportError as e:
+    SAM_JUDGE_AVAILABLE = False
+    print(f"警告: sam_judge_score未导入，SAM-Audio Judge评分将不可用 - {e}")
+
+# SAM-Audio Judge 四个结果键（模块导入失败时也有定义，final_scores 加权用）
+SAM_JUDGE_RESULT_KEYS = ('judge_overall', 'judge_recall', 'judge_precision', 'judge_faithfulness')
+
+# 导入 SNR 成分分析指标（docs/snr_scoring_deploy_plan_v2.md；8391 客户端，无本地权重）
+sys.path.insert(0, os.path.join(_ALGORITHMS_DIR, 'snr'))
+try:
+    from snr_metrics import SnrMetrics
+    SNR_METRICS_AVAILABLE = True
+except ImportError as e:
+    SNR_METRICS_AVAILABLE = False
+    print(f"警告: snr_metrics未导入，SNR成分分析指标将不可用 - {e}")
+
+# SNR 成分分析结果键（None 哨兵：0 dB 是合法实测值，不可走 0.0=失败通道；
+# 这些键永不进 final_scores 加权——dB 语义混入 0-5 加权均值必然扭曲）
+SNR_RESULT_KEYS = ('noise_floor_snr', 'speech_ratio', 'vocals_resid_snr',
+                   'vocals_resid_snr_p10', 'resid_energy_share', 'residual_attribution')
 
 try:
     import pesq
@@ -311,14 +352,15 @@ def get_ref_file_by_content(input_wav_file, ref_dir, use_cache=True):
     # 从切分文件名尾部匹配参考音频名（支持任意参考文件命名）
     # 如 dut_2m_降噪开_我的录音.wav → 查找 ref_dir/我的录音.wav
     # 如 dut_2m_降噪开_ref_001.wav → 查找 ref_dir/ref_001.wav
+    # 仅在已注册的参考音频中匹配，未注册的手动放置文件不参与
     if ref_dir and os.path.isdir(ref_dir):
         try:
-            ref_files = [f for f in os.listdir(ref_dir)
-                        if f.endswith(('.wav', '.mp3', '.flac'))]
-            for ref_filename in ref_files:
+            from reference_matcher import get_registered_ref_files
+            # 仅 speech 类型参考参与人声匹配（音乐参考会被误切分，2026-11）
+            ref_files = get_registered_ref_files(ref_dir, audio_type='speech')  # [(filename, abspath)]
+            for ref_filename, ref_candidate in ref_files:
                 ref_stem = os.path.splitext(ref_filename)[0]
                 if input_stem.endswith('_' + ref_stem) or input_stem.endswith('-' + ref_stem) or input_stem == ref_stem:
-                    ref_candidate = os.path.join(ref_dir, ref_filename)
                     if os.path.exists(ref_candidate):
                         logger.info(f"[参考匹配-切分映射] {input_basename} -> {ref_filename}")
                         with _ref_match_stats_lock:
@@ -513,7 +555,7 @@ def load_audio_cached(file_path: str, sr: int = None) -> Tuple[np.ndarray, int]:
 
 # ============ 优化的MOS计算类 ============
 
-class OptimizedDNSMOScore:
+class DNSMOScore:
     """优化的DNSMOS评分"""
 
     def __init__(self) -> None:
@@ -727,108 +769,245 @@ class OptimizedDNSMOScore:
         return {'OVRL': ovrl, 'SIG': sig, 'BAK': bak, 'P808_MOS': p808mos}
 
 
-class OptimizedNisqaMosScore:
-    """优化的NISQA评分 — 模型权重只加载一次，后续调用仅重建轻量Dataset"""
+# DNSMOS-C / DNSMOSPro 子指标配置：(选择键, 模型根目录, checkpoint 子目录)
+# 每个模型按训练数据集暴露 3 个 checkpoint，共 6 个无参考 MOS 子指标。
+DNSMOSC_PRO_VARIANTS = [
+    ('dnsmosc_nisqa',     'DNSMOS-C', 'NISQA'),
+    ('dnsmosc_bvcc',      'DNSMOS-C', 'BVCC'),
+    ('dnsmosc_tencent',   'DNSMOS-C', 'Tencent'),
+    ('dnsmospro_nisqa',   'DNSMOSPro', 'NISQA'),
+    ('dnsmospro_bvcc',    'DNSMOSPro', 'BVCC'),
+    ('dnsmospro_vcc2018', 'DNSMOSPro', 'VCC2018'),
+]
+
+# 默认勾选的 DNSMOS-C/Pro 子键（2026-12-11 收敛：拾音器实验补测 |r|——
+# dnsmospro_bvcc 0.833 为全场第二强单指标，默认保留；
+# 其余 5 个 |r| 0.37~0.61 低于现有默认集中位数，改为显式勾选，
+# 与前端 MOS_DEFAULT_METRICS 口径一致；横向对比/交叉验证场景手动勾选。）
+DNSMOSC_PRO_DEFAULT_KEYS = ['dnsmospro_bvcc']
+
+# 所有无参考指标键（含 DNSMOS-C / DNSMOSPro 子指标），用于 compute_mos_scores 入口过滤
+NO_REF_METRICS = ['dnsmos', 'nisqa', 'scoreq', 'utmos', 'sam_judge', 'snr_metrics'] + [v[0] for v in DNSMOSC_PRO_VARIANTS]
+
+# ── 客观指标可靠度表（用于最终分加权，而非等权均值）──────────────────
+# 来源：主观听音试验「工业拾音器拾音对比--人声」(mos_ref, N=8 条件) 中各客观指标
+# 与主观 MOS 均值的 |Pearson r|。计算指标可由用户自由勾选子集，运行时仅对
+# 「已选中且该文件实际产出非0值」的指标做可靠度归一化加权，缺哪个就剔除哪个。
+# 设计要点：
+#   - 负相关指标(utmos/dis_pred/SIG/col_pred)采用「低权重计入」：保留其微小贡献、
+#     不翻转方向、不剔除，按可靠度自然压到接近 0，避免小样本噪声被翻转放大。
+#   - PESQ 在「实地录制、同内容不同源」场景原理性失效(r≈0.09)，给最低可靠度；
+#     其低相关不是代码 bug(匹配本身正确)，故不改匹配管线，仅在此降权。
+#   - DNSMOS-C / DNSMOSPro 子指标已补测（同实验 N=8 条件相关性），见各键注释。
+METRIC_RELIABILITY: Dict[str, float] = {
+    # DNSMOS 系（背景噪声/整体质量维度，相关性最高）
+    'BAK':       0.949,
+    'OVRL':      0.746,
+    'P808_MOS':  0.840,
+    'SIG':       0.143,   # 负相关，低权重计入
+    # NISQA 系
+    'noi_pred':  0.869,
+    'loud_pred': 0.624,
+    'mos_pred':  0.482,
+    'dis_pred':  0.439,   # 负相关，低权重计入
+    'col_pred':  0.055,   # 负相关，低权重计入
+    # 无参考单值
+    'scoreq':    0.698,
+    'utmos':     0.220,   # 负相关，低权重计入
+    # SAM-Audio Judge（恒等口径）——2026-12-02 已实测补测（拾音器实验 6 听音人 × 8 条件）：
+    # overall r=+0.12 / recall r=+0.21 / precision r=-0.30 / faithfulness r=+0.43，
+    # 全部不显著（p>0.17），且音量归一化后 overall 反转为负相关。
+    # 根因：恒等口径衡量「像不像理想的语音提取结果」，合成/TTS 音频虚高（clean.wav 得 5.12）、
+    # 真实录音因环境噪底被系统性低估（ref_001 得 1.34）。已于前端下线（2026-12-02），
+    # 不再计入综合分加权；后端管线保留，语音分离/降噪 A/B 场景可经 API 显式勾选。
+    'judge_overall':      0.0,
+    'judge_recall':       0.0,
+    'judge_precision':    0.0,
+    'judge_faithfulness': 0.0,
+    # 有参考（实地录制场景普遍不适用的侵入式指标）
+    'pesq':      0.086,
+    'STOI':      0.588,
+    'SISDR':     0.495,
+    'tcf':       0.245,
+    # WER/WCORR 在本实验近常量(无区分度)，给低可靠度；值>0 才计入的规则保留
+    'wer':       0.100,
+    'wcorr':     0.100,
+    # DNSMOS-C / DNSMOSPro 子指标（实测补测，来源同上 N=8 条件相关性）
+    'dnsmosc_nisqa':     0.570,
+    'dnsmosc_bvcc':      0.608,
+    'dnsmosc_tencent':   0.402,
+    'dnsmospro_nisqa':   0.594,
+    'dnsmospro_bvcc':    0.833,
+    'dnsmospro_vcc2018': 0.374,
+}
+# 未列入表的指标兜底可靠度（保持向后兼容：新指标不至于被完全忽略）
+METRIC_RELIABILITY_DEFAULT = 0.5
+
+
+def _weighted_mean(pairs: List[Tuple[float, float]]) -> float:
+    """对 (score, weight) 列表做归一化加权均值；权重全 0 时退化为等权均值。"""
+    if not pairs:
+        return 0.0
+    scores = np.array([p[0] for p in pairs], dtype=float)
+    weights = np.array([p[1] for p in pairs], dtype=float)
+    total = float(weights.sum())
+    if total <= 0:
+        return float(np.mean(scores))
+    return float(np.sum(scores * weights) / total)
+
+
+class DnsmosCProScore:
+    """DNSMOS-C / DNSMOSPro 评分（torch.jit 脚本化模型）
+
+    两个模型结构同源：输入 16kHz 单声道音频裁剪/补齐到 10s，经 STFT(log 幅度)
+    后输入 CNN，输出高斯分布 (mean, variance)；mean 即标量 MOS(1~5)。
+    本类只上报 mean（不上报 variance）。
+
+    与现有 DNSMOScore(ONNX) 的差异：本类用 torch.jit.load 直接加载脚本化模型，
+    无需 gin-config，无需重建网络。
+    """
+
+    SR = 16000
+    INPUT_SAMPLES = 160_000  # 10s @16kHz
+
+    def __init__(self, variant: str, ckpt_root: str, ckpt_subdir: str) -> None:
+        import time
+        print(f"\n[{variant}] 初始化模型 ({ckpt_root}/{ckpt_subdir})...")
+        start_time = time.time()
+
+        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        model_path = os.path.join(project_root, 'models', ckpt_root, ckpt_subdir, 'model_best.pt')
+
+        print(f"[{variant}] 模型路径: {model_path}")
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"{variant} 模型未找到: {model_path}")
+
+        # CUDA 加速（沿用项目现有 torch.cuda 判断）
+        device = torch.device('cuda' if cuda.is_available() else 'cpu')
+        print(f"[{variant}] 使用设备: {device}")
+
+        self.device = device
+        self.variant = variant
+        self.model = torch.jit.load(model_path, map_location='cpu').to(device).eval()
+
+        init_time = time.time() - start_time
+        print(f"[{variant}] 模型初始化完成 (耗时: {init_time:.2f}s)")
+
+    @staticmethod
+    def _stft(samples: np.ndarray,
+              win_length: int = 320, hop_length: int = 160, n_fft: int = 320,
+              use_log: bool = True, use_magnitude: bool = True) -> np.ndarray:
+        """STFT → log 幅度谱，移植自源码 utils.stft（训练默认参数）。"""
+        if use_log and not use_magnitude:
+            raise ValueError('Log is only available if the magnitude is to be computed.')
+        spec = librosa.stft(y=samples, win_length=win_length,
+                            hop_length=hop_length, n_fft=n_fft)
+        spec = spec.T
+        if use_magnitude:
+            spec = np.abs(spec)
+        if use_log:
+            spec = np.clip(spec, 10 ** (-7), 10 ** 7)
+            spec = np.log10(spec)
+        return spec
+
+    @staticmethod
+    def _repetitive_crop(samples: np.ndarray, length: int) -> np.ndarray:
+        """重复填充至指定长度（短音频重复自身），移植自源码 Audio.repetitive_crop。"""
+        new_samples = samples
+        while len(new_samples) < length:
+            new_samples = np.concatenate((new_samples, new_samples))
+        return new_samples[:length]
+
+    def _predict_one(self, file_path: str) -> float:
+        """单文件推理，返回 MOS mean。"""
+        # 复用全局音频缓存（已处理多声道取首声道 + 重采样到 16kHz）
+        audio, _ = load_audio_cached(file_path, sr=self.SR)
+        audio = np.asarray(audio, dtype=np.float32)
+        audio = self._repetitive_crop(audio, self.INPUT_SAMPLES)
+
+        spec = self._stft(audio)
+        spec_t = torch.from_numpy(spec).float().to(self.device)[None, None, ...]  # [1,1,T,F]
+
+        with torch.no_grad():
+            output = self.model(spec_t)
+        pred = output[-1] if isinstance(output, tuple) else output
+        pred = pred.squeeze().detach().cpu().numpy()
+        return float(pred[0])  # mean（predictions[:,0]）
+
+    @timed_execution("dnsmosc_pro")
+    def get_mos(self, file_list) -> dict:
+        """计算单个子指标 - 使用共享线程池并行多文件。"""
+        score_list = [0.0 for _ in range(len(file_list))]
+
+        def process_single(file_path, idx):
+            try:
+                return idx, self._predict_one(file_path)
+            except Exception as e:
+                print(f"{self.variant} 计算失败 {file_path}: {e}")
+                return idx, 0.0
+
+        executor = get_shared_executor()
+        futures = [executor.submit(process_single, f, i) for i, f in enumerate(file_list)]
+        for future in futures:
+            idx, score = future.result()
+            score_list[idx] = score
+
+        return {self.variant: score_list}
+
+
+class NisqaMosScore:
+    """优化的NISQA评分"""
 
     def __init__(self):
         import time
         print("\n[NISQA] 初始化NISQA模型...")
         start_time = time.time()
-
+        
         if not NISQA_AVAILABLE:
             raise ImportError("nisqa未安装")
-
+        
         # 获取项目根目录
         project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-
-        # 模型候选路径（按优先级排列）
-        model_candidates = [
-            ("项目模型目录", os.path.join(project_root, 'models', 'nisqa', 'weights', 'nisqa_3000.tar')),
-            ("算法内置目录", os.path.join(project_root, 'app', 'algorithms', 'nisqa', 'weights', 'nisqa_3000.tar')),
-        ]
-
+        
+        # 检查模型路径
+        model_path_project = os.path.join(project_root, 'models', 'nisqa', 'weights', 'nisqa_3000.tar')
+        model_path_algo = os.path.join(project_root, 'app', 'algorithms', 'nisqa', 'weights', 'nisqa_3000.tar')
+        
         print(f"[NISQA] 检查模型路径...")
-        found_model = None
-        for label, path in model_candidates:
-            if os.path.exists(path):
-                found_model = path
-                print(f"  ✓ 找到模型 ({label}): {path}")
-                break
-            else:
-                print(f"  - 未找到 ({label}): {path}")
-
-        if not found_model:
-            raise FileNotFoundError(
-                "[NISQA] 模型文件 'nisqa_3000.tar' 未找到。\n"
-                f"  搜索路径:\n"
-                f"    1. {model_candidates[0][1]}\n"
-                f"    2. {model_candidates[1][1]}\n"
-                f"  请将模型文件放置于以上任一目录。"
-            )
-
-        # 保存模型路径和基础参数，延迟加载实际权重（首次 get_mos 时触发）
-        self._model_path = found_model
-        self._nisqa_instance = None  # NisqaModel 实例（含已加载权重），首次调用时创建
-        self._model_loaded = False
-
+        if os.path.exists(model_path_project):
+            self.nisqa_model = model_path_project
+            print(f"  ✓ 使用项目路径模型: {model_path_project}")
+        elif os.path.exists(model_path_algo):
+            self.nisqa_model = model_path_algo
+            print(f"  ✓ 使用算法路径模型: {model_path_algo}")
+        else:
+            # 使用默认文件名，让nisqa自己查找
+            self.nisqa_model = 'nisqa_3000.tar'
+            print(f"  ⚠ 本地模型未找到，使用默认配置: {self.nisqa_model}")
+        
+        self.nisqa_mode = "predict_list"
+        
         init_time = time.time() - start_time
-        print(f"[NISQA] 模型路径确认完成 (耗时: {init_time:.2f}s，权重延迟加载)")
+        print(f"[NISQA] 模型初始化完成 (耗时: {init_time:.2f}s)")
         print(f"  ✓ NISQA评分器就绪")
-
-    def _ensure_model_loaded(self, file_dir_list):
-        """
-        确保模型权重已加载。首次调用时执行完整 torch.load + 模型构建，
-        后续调用仅重建 Dataset（轻量操作）。
-        """
-        if self._model_loaded:
-            return
-
-        print(f"[NISQA] 首次加载模型权重（后续调用将复用）...")
-        load_start = time.time()
-
-        # 构建参数并创建 NisqaModel 实例（触发 _loadModel 从 .tar 加载权重）
-        from nisqa.nisqa_lib.NISQA_model import NisqaModel as _NisqaModel
-
-        args = {
-            'mode': 'predict_list',
-            'pretrained_model': self._model_path,
-            'deg_list': file_dir_list,
-            'output_dir': '',
-            'bs': 10,
-            'num_workers': 0,
-            'ms_channel': None,
-        }
-        args['tr_bs_val'] = args['bs']
-        args['tr_num_workers'] = args['num_workers']
-
-        self._nisqa_instance = _NisqaModel(args)
-        self._model_loaded = True
-
-        load_time = time.time() - load_start
-        print(f"[NISQA] 模型权重加载完成 (耗时: {load_time:.2f}s)")
-
+    
     @timed_execution("nisqa")
     def get_mos(self, file_dir_list) -> dict:
-        """计算nisqa分 — 复用已加载的模型权重，仅重建Dataset"""
+        """计算nisqa分 - 使用列表模式批量处理"""
         file_num = len(file_dir_list)
-
-        if self._model_loaded:
-            # 后续调用：仅更新文件列表并重建 Dataset（轻量操作，不重新 torch.load）
-            self._nisqa_instance.args['deg_list'] = file_dir_list
-            self._nisqa_instance.args['mode'] = 'predict_list'
-            self._nisqa_instance.args['tr_bs_val'] = self._nisqa_instance.args.get('bs', 10)
-            self._nisqa_instance.args['tr_num_workers'] = self._nisqa_instance.args.get('num_workers', 0)
-            self._nisqa_instance._loadDatasets()
-        else:
-            # 首次调用：完整加载模型权重 + Dataset
-            self._ensure_model_loaded(file_dir_list)
-
-        # 推理（复用已加载的模型权重，不再创建/销毁 NisqaModel）
-        nisqa_prediction = self._nisqa_instance.predict()
-
+        
+        # 使用predict_list模式一次性处理所有文件
+        nisqa_prediction = nisqa_predict(
+            mode=self.nisqa_mode,
+            deg_list=file_dir_list,
+            model=self.nisqa_model,
+            bs=10,  # 增加batch size
+            num_workers=0  # 使用主进程加载（多线程环境下num_workers>0会死锁）
+        )
+        
         ret = nisqa_prediction.to_dict(orient='list')
         ret.pop("deg", None)
-
+        
         # 验证输出长度
         for k, v in ret.items():
             if len(v) != file_num:
@@ -838,17 +1017,47 @@ class OptimizedNisqaMosScore:
                 else:
                     v = v[:file_num]
                 ret[k] = v
-
+        
         return ret
 
 
-class OptimizedScoreqScore:
+class ScoreqScore:
     """优化的Scoreq评分"""
-    
+
+    # 本地模型目录（与DNSMOS同模式，优先于 ~/.cache/scoreq/）
+    _LOCAL_MODEL_DIR = os.path.join(_PROJECT_ROOT, 'models', 'scoreq', 'onnx')
+
+    @classmethod
+    def _local_model_path(cls, data_domain, mode):
+        """返回本地模型路径；不存在或文件过小（下载残片）则返回None"""
+        domain_part = 'telephone' if data_domain == 'natural' else 'synthetic'
+        mode_part = 'adapt_nr' if mode == 'nr' else 'fixed_nmr'
+        path = os.path.join(cls._LOCAL_MODEL_DIR, f"{mode_part}_{domain_part}.onnx")
+        # 完整模型约378MB，小于100MB视为下载中断的残片
+        if os.path.exists(path) and os.path.getsize(path) > 100 * 1024 * 1024:
+            return path
+        return None
+
     def __init__(self, data_domain='natural', mode='nr'):
         if scoreq is None:
             raise ImportError("scoreq未安装")
-        self.pred_mos_ins = scoreq.Scoreq(data_domain=data_domain, mode=mode)
+        # 优先使用本地 models/scoreq/onnx/ 下的模型，绕过 ~/.cache/scoreq/ 下载缓存
+        local_path = self._local_model_path(data_domain, mode)
+        if local_path:
+            import onnxruntime as _ort
+            providers = ['CUDAExecutionProvider', 'CPUExecutionProvider'] if cuda.is_available() else ['CPUExecutionProvider']
+            self.session = _ort.InferenceSession(local_path, providers=providers)
+            # scoreq包的predict逻辑只依赖session和load_processing，直接注入
+            self.pred_mos_ins = scoreq.Scoreq.__new__(scoreq.Scoreq)
+            self.pred_mos_ins.data_domain = data_domain
+            self.pred_mos_ins.mode = mode
+            self.pred_mos_ins.use_onnx = True
+            self.pred_mos_ins.model = None
+            self.pred_mos_ins.session = self.session
+            self.pred_mos_ins.device = self.session.get_providers()[0]
+            print(f"[Scoreq] 使用本地模型: {local_path}")
+        else:
+            self.pred_mos_ins = scoreq.Scoreq(data_domain=data_domain, mode=mode)
     
     @timed_execution("scoreq")
     def get_mos(self, file_dir_list):
@@ -872,7 +1081,7 @@ class OptimizedScoreqScore:
         return {"scoreq": score_list}
 
 
-class OptimizedRefScore:
+class RefScore:
     """优化的带参考评分"""
     
     def __init__(self):
@@ -960,7 +1169,7 @@ class OptimizedRefScore:
         return {'STOI': STOI, 'SISDR': SISDR, 'pesq': PESQ}
 
 
-class OptimizedWerScore:
+class WerScore:
     """优化的WER评分"""
     
     def __init__(self):
@@ -1036,19 +1245,28 @@ class OptimizedWerScore:
         return text
     
     @timed_execution("wer")
-    def get_wer(self, file_dir_list, ref_dir=None):
-        """计算wer - 多文件并行转写"""
+    def get_wer(self, file_dir_list, ref_dir=None, precomputed_wer: Optional[Dict[str, Tuple[float, float]]] = None):
+        """计算wer - 多文件并行转写
+
+        Args:
+            precomputed_wer: 本任务预检测阶段产出的 WER 缓存 {ref_name: (wer, wcorr)}。
+                传入时按任务隔离读取，避免多任务并发时全局缓存相互污染。
+        """
         file_num = len(file_dir_list)
         wer_data = [0.0 for _ in range(file_num)]
         wcorr = [0.0 for _ in range(file_num)]
 
-        # 检查全局WER缓存（由预检测阶段的ASR语义匹配写入）
+        # 优先使用按任务传入的 WER 缓存（线程安全，无全局污染）；
+        # 未传入时回退到全局缓存（兼容旧调用方，单任务串行场景安全）。
         _precomputed_wer = None
-        try:
-            from segmentation_optimizer import get_wer_from_cache
-            _precomputed_wer = get_wer_from_cache
-        except ImportError:
-            pass
+        if precomputed_wer is not None:
+            _precomputed_wer = precomputed_wer.get
+        else:
+            try:
+                from segmentation_optimizer import get_wer_from_cache
+                _precomputed_wer = get_wer_from_cache
+            except ImportError:
+                pass
 
         def _process_one_file(file_index: int, file: str) -> tuple:
             """单个文件的ASR转写+WER计算"""
@@ -1057,23 +1275,32 @@ class OptimizedWerScore:
                 if _precomputed_wer is not None:
                     file_basename = os.path.basename(file)
                     file_stem = os.path.splitext(file_basename)[0]
-                    # 用文件名后缀匹配WER缓存键（支持任意参考文件命名）
-                    cached_keys = None
-                    try:
-                        from segmentation_optimizer import _wer_cache as _wc, _wer_cache_lock
-                        with _wer_cache_lock:
-                            cached_keys = list(_wc.keys())
-                    except Exception:
-                        pass
-                    if cached_keys:
-                        for ref_name in cached_keys:
-                            ref_stem = os.path.splitext(ref_name)[0]
-                            if file_stem.endswith('_' + ref_stem) or file_stem.endswith('-' + ref_stem) or file_stem == ref_stem:
-                                cached = _precomputed_wer(ref_name)
-                                if cached is not None:
-                                    logger.debug(f"[WER-缓存] {file_basename} -> {ref_name}: "
-                                                f"WER={cached[0]:.3f}, WCorr={cached[1]:.3f}")
-                                    return file_index, cached[0], cached[1]
+                    # 按任务传入的缓存键为「切分文件词干」{test_stem}_{ref_stem}，
+                    # 与切分文件名精确一致，可直接精确命中；不再用 ref_name 后缀
+                    # 模糊匹配（多个测试音频共享同一参考时会互相覆盖）。
+                    if precomputed_wer is not None:
+                        cached = precomputed_wer.get(file_stem)
+                        if cached is not None:
+                            logger.debug(f"[WER-缓存] {file_basename} -> {file_stem}: "
+                                        f"WER={cached[0]:.3f}, WCorr={cached[1]:.3f}")
+                            return file_index, cached[0], cached[1]
+                    else:
+                        # 回退全局缓存（旧调用方，键为 ref_name）；保留后缀模糊匹配
+                        try:
+                            from segmentation_optimizer import _wer_cache as _wc, _wer_cache_lock
+                            with _wer_cache_lock:
+                                cached_keys = list(_wc.keys())
+                        except Exception:
+                            cached_keys = None
+                        if cached_keys:
+                            for ref_name in cached_keys:
+                                ref_stem = os.path.splitext(ref_name)[0]
+                                if file_stem.endswith('_' + ref_stem) or file_stem.endswith('-' + ref_stem) or file_stem == ref_stem:
+                                    cached = _precomputed_wer(ref_name)
+                                    if cached is not None:
+                                        logger.debug(f"[WER-缓存] {file_basename} -> {ref_name}: "
+                                                    f"WER={cached[0]:.3f}, WCorr={cached[1]:.3f}")
+                                        return file_index, cached[0], cached[1]
 
                 # 缓存未命中，执行ASR转写
                 result = self.model.transcribe(file)
@@ -1109,7 +1336,7 @@ class OptimizedWerScore:
         return {'wer': wer_data, 'wcorr': wcorr}
 
 
-class OptimizedToneColorFidelityScore:
+class ToneColorFidelityScore:
     """优化的音色还原度评分 - 支持多模型加权评估"""
 
     # GPU显存预算比例：超过此阈值时将新模型加载到CPU而非GPU
@@ -1153,7 +1380,6 @@ class OptimizedToneColorFidelityScore:
         }
 
         self._pipeline_cache = {}
-        self._pipeline_lock = threading.Lock()  # 保护 _pipeline_cache 的并发访问
         self._init_error = None
     
     def _check_and_fix_tcf_config(self, model_path: str) -> None:
@@ -1204,17 +1430,8 @@ class OptimizedToneColorFidelityScore:
         return False, None, False
     
     def _get_pipeline(self, alg: str):
-        """获取或创建指定算法的pipeline（线程安全）"""
-        # 快速路径：已缓存则直接返回（读锁不需要，Python dict.get 是原子的）
-        cached = self._pipeline_cache.get(alg)
-        if cached is not None:
-            return cached
-
-        # 慢路径：加锁创建 pipeline，防止并发重复创建
-        with self._pipeline_lock:
-            # 双重检查：锁内再次确认未被其他线程创建
-            if alg in self._pipeline_cache:
-                return self._pipeline_cache[alg]
+        """获取或创建指定算法的pipeline"""
+        if alg not in self._pipeline_cache:
             model_config = self.sv_model_dict[alg]
             exists, model_path, is_project = self._check_model_exists(model_config)
 
@@ -1332,15 +1549,24 @@ class OptimizedToneColorFidelityScore:
             file_embedding_score_dict[test_file] = {}
 
         # 给参考音频注册并加入待分析列表
-        ref_files_in_dir = [f for f in os.listdir(ref_dir) if f.endswith(('.wav', '.mp3', '.flac'))]
-        logger.info(f"[TCF] 参考目录: {ref_dir}, 参考音频文件数: {len(ref_files_in_dir)}")
+        # 注意：仅扫描已注册（.metadata.json 中登记）的参考音频，避免手动放入
+        # 但未注册的文件污染评分；与 get_ref_file_by_content 的候选集保持一致。
+        # 使用绝对路径作为字典键，与 get_ref_file_by_content 返回的绝对路径对齐，
+        # 否则 ref_file not in file_embedding_score_dict 会因路径形态不一致
+        # （相对 vs 绝对）而误判未匹配，导致 TCF 全为 0。
+        try:
+            from reference_matcher import get_registered_ref_files
+            ref_files_in_dir = get_registered_ref_files(ref_dir, audio_type='speech')  # [(filename, abspath)]
+        except Exception:
+            ref_files_in_dir = []
+        logger.info(f"[TCF] 参考目录: {ref_dir}, 已注册参考音频数: {len(ref_files_in_dir)}")
         if ref_files_in_dir:
-            logger.info(f"[TCF] 参考文件列表: {ref_files_in_dir}")
+            logger.info(f"[TCF] 参考文件列表: {[fn for fn, _ in ref_files_in_dir]}")
         else:
-            logger.warning(f"[TCF] 参考目录中没有音频文件，TCF评分将全部为0")
+            logger.warning(f"[TCF] 参考目录中无已注册参考音频，TCF评分将全部为0")
 
-        for ref_file in ref_files_in_dir:
-            ref_file_full_path = os.path.join(ref_dir, ref_file)
+        for ref_file, ref_file_full_path in ref_files_in_dir:
+            ref_file_full_path = os.path.abspath(ref_file_full_path)
             file_embedding_score_dict[ref_file_full_path] = {}
             test_file_list.append(ref_file_full_path)
 
@@ -1392,23 +1618,30 @@ class OptimizedToneColorFidelityScore:
                 logger.warning(f"[TCF] ✗ [{alg}] 模型计算失败: {e}")
                 return alg, None, e
 
-        # TCF模型并行执行（复用全局共享线程池，避免每次 get_mos() 创建/销毁 ThreadPoolExecutor）
-        # 当前仅有 campplus 单模型，共享线程池的 max_workers=8 足够
-        _tcf_executor = get_shared_executor()
-        tcf_futures = {
-            _tcf_executor.submit(_run_single_model, alg): alg
-            for alg in self.sv_model_dict.keys()
-        }
+        # TCF模型并行执行（限制并发数防OOM）
+        # _TCF_MAX_CONCURRENT 控制GPU峰值显存，2路并发约需6-8GB
+        _max_concurrent = getattr(self, '_TCF_MAX_CONCURRENT', 2)
+        _tcf_executor = ThreadPoolExecutor(
+            max_workers=_max_concurrent,
+            thread_name_prefix='tcf_parallel'
+        )
+        try:
+            tcf_futures = {
+                _tcf_executor.submit(_run_single_model, alg): alg
+                for alg in self.sv_model_dict.keys()
+            }
 
-        for future in as_completed(tcf_futures):
-            alg, embeddings, error = future.result()
-            if error is None:
-                available_algs.append(alg)
-                with file_embedding_lock:
-                    for fpath, emb in embeddings.items():
-                        file_embedding_score_dict[fpath][alg] = {"embedding": emb}
-            else:
-                failed_algs.append(alg)
+            for future in as_completed(tcf_futures):
+                alg, embeddings, error = future.result()
+                if error is None:
+                    available_algs.append(alg)
+                    with file_embedding_lock:
+                        for fpath, emb in embeddings.items():
+                            file_embedding_score_dict[fpath][alg] = {"embedding": emb}
+                else:
+                    failed_algs.append(alg)
+        finally:
+            _tcf_executor.shutdown(wait=True)
 
         if not available_algs:
             logger.error(f"[TCF] 所有TCF模型都不可用！失败的模型: {failed_algs}")
@@ -1472,210 +1705,93 @@ class OptimizedToneColorFidelityScore:
         return {"tcf": total_score_list}
 
 
-# ============ 统一的最终MOS得分计算（单数据源，消除双重公式） ============
-
-# 默认指标归一化规则：将各原始指标映射到 [0, 5] 区间
-# 所有指标均假设"越高越好"；原始值越低越好的指标需反转
-_METRIC_KEY_MAP = {
-    'pesq': 'pesq',
-    'stoi': 'STOI',
-    'sisdr': 'SISDR',
-    'wer': 'wer',
-    'wcorr': 'wcorr',
-    'tcf': 'tcf',
-    'dnsmos': ['OVRL', 'SIG', 'BAK', 'P808_MOS'],
-    'nisqa': ['mos_pred', 'noi_pred', 'dis_pred', 'col_pred', 'loud_pred'],
-    'scoreq': 'scoreq',
-    'utmos': 'utmos',
-}
-
-# 默认评分权重（与 config.yaml scoring.weights 对应）
-_DEFAULT_SCORING_WEIGHTS = {
-    'stoi': 5.0, 'sisdr': 5.0, 'pesq': 1.0,
-    'dnsmos_ovrl': 1.0, 'dnsmos_sig': 1.0, 'dnsmos_bak': 1.0, 'dnsmos_p808': 1.0,
-    'wer': 5.0, 'wcorr': 5.0,
-    'nisqa_mos': 1.0, 'nisqa_noi': 1.0, 'nisqa_dis': 1.0, 'nisqa_col': 1.0, 'nisqa_loud': 1.0,
-    'tcf': 5.0, 'scoreq': 1.0, 'utmos': 1.0,
-}
-
-
-def _load_scoring_weights_from_config() -> dict:
-    """从 config.yaml 加载评分权重，失败时返回默认权重"""
-    import yaml
-    _config_paths = [
-        os.path.join(_PROJECT_ROOT, "config", "config.yaml"),
-        os.path.join(_PROJECT_ROOT, "config.yaml"),
-    ]
-    for _cfg_path in _config_paths:
-        if os.path.exists(_cfg_path):
-            try:
-                with open(_cfg_path, 'r') as _f:
-                    _config = yaml.safe_load(_f)
-                _weights = _config.get('scoring', {}).get('weights', {})
-                if _weights:
-                    # 合并默认值，确保所有键都存在
-                    merged = dict(_DEFAULT_SCORING_WEIGHTS)
-                    merged.update(_weights)
-                    logger.info(f"[评分权重] 从配置文件加载: {_cfg_path}")
-                    return merged
-            except Exception:
-                pass
-    logger.info("[评分权重] 使用默认权重")
-    return dict(_DEFAULT_SCORING_WEIGHTS)
-
-
-def compute_final_mos_scores(
-    results: dict,
-    audio_files: list,
-    has_reference: bool,
-    selected_metrics: Optional[List[str]] = None,
-    weights: Optional[dict] = None,
-) -> List[float]:
-    """
-    统一的最终MOS得分计算函数（单数据源）。
-
-    所有调用方（优化路径/回退路径）必须通过此函数计算最终得分，
-    确保同一批音频得到相同的MOS分数。
-
-    Args:
-        results: 各指标的原始值字典，如 {'OVRL': [1.2, 3.4], 'pesq': [2.1, 3.0], ...}
-        audio_files: 音频文件路径列表
-        has_reference: 是否有参考音频
-        selected_metrics: 用户选择的计算项目列表
-        weights: 评分权重字典（None则从config.yaml加载，加载失败则使用默认权重）
-
-    Returns:
-        每个文件的最终MOS得分列表
-    """
-    file_num = len(audio_files)
-
-    if selected_metrics is None:
-        selected_metrics = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos']
-
-    if weights is None:
-        weights = _load_scoring_weights_from_config()
-
-    def get_value(key, idx, default=0.0):
-        if key in results and idx < len(results[key]):
-            val = results[key][idx]
-            return float(val) if isinstance(val, (int, float)) else default
-        return default
-
-    final_scores = []
-    for i in range(file_num):
-        # 收集 (normalized_score, weight) 对
-        weighted_scores = []
-
-        # ── NISQA 子指标（原始值 1-5 MOS 区间） ──
-        if 'nisqa' in selected_metrics:
-            mos_pred = get_value('mos_pred', i)
-            noi_pred = get_value('noi_pred', i)
-            dis_pred = get_value('dis_pred', i)
-            col_pred = get_value('col_pred', i)
-            loud_pred = get_value('loud_pred', i)
-            weighted_scores.append((mos_pred, weights.get('nisqa_mos', 1.0)))
-            weighted_scores.append((noi_pred, weights.get('nisqa_noi', 1.0)))
-            weighted_scores.append((dis_pred, weights.get('nisqa_dis', 1.0)))
-            weighted_scores.append((col_pred, weights.get('nisqa_col', 1.0)))
-            weighted_scores.append((loud_pred, weights.get('nisqa_loud', 1.0)))
-
-        # ── DNSMOS 子指标（原始值 1-5 MOS 区间，越高越好） ──
-        if 'dnsmos' in selected_metrics:
-            ovrl = get_value('OVRL', i)
-            sig = get_value('SIG', i)
-            bak = get_value('BAK', i)
-            p808 = get_value('P808_MOS', i)
-            weighted_scores.append((ovrl, weights.get('dnsmos_ovrl', 1.0)))
-            weighted_scores.append((sig, weights.get('dnsmos_sig', 1.0)))
-            weighted_scores.append((bak, weights.get('dnsmos_bak', 1.0)))
-            weighted_scores.append((p808, weights.get('dnsmos_p808', 1.0)))
-
-        # ── Scoreq（原始值 0-5 区间） ──
-        if 'scoreq' in selected_metrics:
-            weighted_scores.append((get_value('scoreq', i), weights.get('scoreq', 1.0)))
-
-        # ── UTMOS（原始值 0-5 区间） ──
-        if 'utmos' in selected_metrics:
-            weighted_scores.append((get_value('utmos', i), weights.get('utmos', 1.0)))
-
-        # ── 有参考指标（仅 has_reference=True 且值非零时参与计算） ──
-        if has_reference:
-            # STOI: [-1, 1] → [0, 5] 线性映射（STOI是有界的，线性映射更合适）
-            if 'stoi' in selected_metrics:
-                stoi = get_value('STOI', i)
-                if stoi != 0.0:
-                    weighted_scores.append(((stoi + 1) * 2.5, weights.get('stoi', 5.0)))
-
-            # SISDR: (-∞, +∞) → [0, 5] sigmoid归一化
-            if 'sisdr' in selected_metrics:
-                sisdr = get_value('SISDR', i)
-                if sisdr != 0.0:
-                    weighted_scores.append((5 / (1 + np.exp(-sisdr / 10)), weights.get('sisdr', 5.0)))
-
-            # PESQ: [0, 4.5] → [1, 4.64] (ITU-T P.862.1 MOS-LQO 标准映射)
-            if 'pesq' in selected_metrics:
-                pesq_val = get_value('pesq', i)
-                if pesq_val != 0.0:
-                    mos_lqo = 0.999 + 4 / (1 + np.exp(-1.4945 * pesq_val + 4.6607))
-                    # MOS-LQO 输出约 [1, 4.64]，缩放到 [0, 5] 区间以便与其他指标对齐
-                    mos_lqo_scaled = (mos_lqo - 1) * (5 / 3.64)  # 映射到 [0, 5]
-                    weighted_scores.append((mos_lqo_scaled, weights.get('pesq', 1.0)))
-
-            # WER: [0, 1] → [0, 5] （越低越好 → 越高越好）
-            if 'wer' in selected_metrics:
-                wer = get_value('wer', i)
-                if wer != 0.0:
-                    weighted_scores.append(((1 - wer) * 5, weights.get('wer', 5.0)))
-
-            # WCORR: [0, 1] → [0, 5]
-            if 'wcorr' in selected_metrics:
-                wcorr = get_value('wcorr', i)
-                if wcorr != 0.0:
-                    weighted_scores.append((wcorr * 5, weights.get('wcorr', 5.0)))
-
-            # TCF: [0, 1] → [0, 5] （余弦相似度）
-            if 'tcf' in selected_metrics:
-                tcf = get_value('tcf', i)
-                if tcf != 0.0:
-                    weighted_scores.append((tcf * 5, weights.get('tcf', 5.0)))
-
-        # ── 加权平均 ──
-        if weighted_scores:
-            total_weight = sum(w for _, w in weighted_scores)
-            if total_weight > 0:
-                tmp = sum(s * w for s, w in weighted_scores) / total_weight
-            else:
-                tmp = 0.0
-        else:
-            tmp = 0.0
-
-        logger.debug(f"FinalScore计算 - 文件{i}: has_ref={has_reference}, "
-                     f"指标数={len(weighted_scores)}, 总权重={sum(w for _,w in weighted_scores):.1f}, "
-                     f"得分={tmp:.2f}")
-        final_scores.append(tmp)
-
-    return final_scores
-
-
 # ============ 并行计算控制器 ============
 
-class ParallelMOSCompute:
-    """并行MOS计算控制器 — 负责初始化模型并编排评分流程"""
+class MOSCompute:
+    """并行MOS计算控制器"""
 
     def __init__(self, max_workers: int = 4):
         self.max_workers = max_workers
-        # 不再创建独立的 ThreadPoolExecutor。
-        # 顶层评分任务（NISQA/DNSMOS/Scoreq/UTMOS）顺序调用，
-        # 各评分器内部通过 get_shared_executor() 实现文件级并行，
-        # 消除双重线程池嵌套导致的资源争用和潜在死锁。
+        self.executor = ThreadPoolExecutor(max_workers=max_workers)
         self.models = {}
         self._init_start_time = None
-        logger.info("[ParallelMOSCompute] 实例创建完成，等待模型初始化...")
+        # ── 模型生命周期与多卡设备管理 ──
+        self._models_lock = threading.RLock()  # 保护 models 字典的卸载/重载
+        self._sam_judge_lock = threading.Lock()  # SAM-Judge 懒加载专用锁（构造 ~14s，勿用 _models_lock 避免阻塞并行重载）
+        self._models_loaded = False            # 模型是否已加载到显存
+        self._active_gpu_id = 0                # 当前模型所在GPU（单卡模式固定0）
+        self._multi_gpu_enabled = self._read_multi_gpu_config()
+        self._idle_unloaded = False            # 是否因空闲超时被卸载
+        logger.info("[MOSCompute] 实例创建完成，等待模型初始化...")
+
+    @staticmethod
+    def _read_multi_gpu_config() -> bool:
+        """
+        判断是否启用多卡策略：
+        - config.yaml multi_gpu_enabled 为 True（默认）
+        - 且检测到 device_count > 1
+        单卡环境即使开启配置也退化为单卡行为（零回归）
+        """
+        try:
+            import yaml as _yaml
+            _cfg_paths = [
+                os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "config", "config.yaml"),
+                os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "config.yaml"),
+            ]
+            _enabled = True
+            for _p in _cfg_paths:
+                if os.path.exists(_p):
+                    with open(_p, 'r') as _f:
+                        _cfg = _yaml.safe_load(_f) or {}
+                    _enabled = bool(_cfg.get('cuda', {}).get('multi_gpu_enabled', True))
+                    break
+            if not _enabled:
+                return False
+            # 检测GPU数量：仅多卡才启用
+            if torch.cuda.is_available() and torch.cuda.device_count() > 1:
+                return True
+            return False
+        except Exception:
+            return False
+
+    def _select_task_device(self) -> int:
+        """
+        为当前评分任务选择GPU设备：
+        - 单卡/未启用多卡: 返回0（保持原行为）
+        - 多卡: 通过GPUDeviceManager选最闲卡并set_device
+        返回选中的gpu_id（CPU模式返回-1）。
+        """
+        if not self._multi_gpu_enabled:
+            return 0
+        try:
+            # 延迟导入，避免backend/app未在sys.path时import失败
+            from app.core.gpu_device_manager import get_gpu_device_manager, init_gpu_device_manager
+            mgr = get_gpu_device_manager()
+            if mgr is None:
+                # 兜底：若main.py未初始化（如独立脚本调用），此处按需初始化
+                mgr = init_gpu_device_manager()
+            if mgr is None or not mgr.cuda_available:
+                return -1
+            # 仅多卡环境才真正选卡，单卡直接返回0
+            if not mgr.multi_gpu:
+                return 0
+            gpu_id = mgr.get_device_for_task()
+            if gpu_id >= 0:
+                mgr.set_active_device(gpu_id)
+            return gpu_id
+        except Exception as e:
+            logger.warning(f"[MOSCompute] 多卡设备选择失败，回退到GPU0: {e}")
+            return 0
 
     def init_models(self):
         """初始化所有模型"""
         # 确保CUDA按配置初始化（延迟加载，避免import时全局副作用）
         init_cuda_from_config()
+        with self._models_lock:
+            if self._models_loaded and self.models:
+                logger.info(f"[MOS模型初始化] 模型已加载，跳过重复初始化: {list(self.models.keys())}")
+                return {'success': [], 'failed': [], 'skipped': []}
+
         self._init_start_time = time.time()
         logger.info("=" * 60)
         logger.info("[MOS模型初始化] 开始初始化所有MOS计算模型")
@@ -1688,9 +1804,9 @@ class ParallelMOSCompute:
         logger.info("[MOS模型初始化] === 无参考模型初始化 ===")
 
         try:
-            logger.info("[MOS模型初始化] [1/7] 正在加载 DNSMOS 模型...")
+            logger.info("[MOS模型初始化] 正在加载 DNSMOS 模型...")
             model_start = time.time()
-            self.models['dnsmos'] = OptimizedDNSMOScore()
+            self.models['dnsmos'] = DNSMOScore()
             model_time = time.time() - model_start
             init_stats['success'].append(('DNSMOS', model_time))
             logger.info(f"[MOS模型初始化] ✓ DNSMOS 模型加载成功 (耗时: {model_time:.2f}s)")
@@ -1699,9 +1815,9 @@ class ParallelMOSCompute:
             logger.error(f"[MOS模型初始化] ✗ DNSMOS 模型加载失败: {e}")
 
         try:
-            logger.info("[MOS模型初始化] [2/7] 正在加载 NISQA 模型...")
+            logger.info("[MOS模型初始化] 正在加载 NISQA 模型...")
             model_start = time.time()
-            self.models['nisqa'] = OptimizedNisqaMosScore()
+            self.models['nisqa'] = NisqaMosScore()
             model_time = time.time() - model_start
             init_stats['success'].append(('NISQA', model_time))
             logger.info(f"[MOS模型初始化] ✓ NISQA 模型加载成功 (耗时: {model_time:.2f}s)")
@@ -1710,9 +1826,9 @@ class ParallelMOSCompute:
             logger.error(f"[MOS模型初始化] ✗ NISQA 模型加载失败: {e}")
 
         try:
-            logger.info("[MOS模型初始化] [3/7] 正在加载 Scoreq 模型...")
+            logger.info("[MOS模型初始化] 正在加载 Scoreq 模型...")
             model_start = time.time()
-            self.models['scoreq'] = OptimizedScoreqScore()
+            self.models['scoreq'] = ScoreqScore()
             model_time = time.time() - model_start
             init_stats['success'].append(('Scoreq', model_time))
             logger.info(f"[MOS模型初始化] ✓ Scoreq 模型加载成功 (耗时: {model_time:.2f}s)")
@@ -1720,13 +1836,23 @@ class ParallelMOSCompute:
             init_stats['failed'].append(('Scoreq', str(e)))
             logger.error(f"[MOS模型初始化] ✗ Scoreq 模型加载失败: {e}")
 
+        # SAM-Audio Judge（约 6GB 权重，默认不勾选）——懒加载：
+        # init 不构造，勾选该指标的任务首次评分时经 _ensure_sam_judge() 加载。
+        # 收益：启动/闲时释放后重载不占 6GB 常驻，不含 sam_judge 的任务免付 ~14s 冷启动。
+        # 模块缺失时此处不报错（懒加载路径会在使用时给出明确失败并补零降级）。
+        if SAM_JUDGE_AVAILABLE:
+            init_stats['skipped'].append(('SAM-Judge', '懒加载（勾选时首次构造）'))
+        else:
+            init_stats['skipped'].append(('SAM-Judge', '模块未安装'))
+            logger.warning("[MOS模型初始化] ⚠ SAM-Audio Judge 模块未安装，勾选该指标时将补零降级")
+
         # 有参考模型
         logger.info("[MOS模型初始化] === 有参考模型初始化 ===")
 
         try:
-            logger.info("[MOS模型初始化] [4/7] 正在加载 RefScore 模型 (PESQ/STOI/SISDR)...")
+            logger.info("[MOS模型初始化] 正在加载 RefScore 模型 (PESQ/STOI/SISDR)...")
             model_start = time.time()
-            self.models['ref_score'] = OptimizedRefScore()
+            self.models['ref_score'] = RefScore()
             model_time = time.time() - model_start
             init_stats['success'].append(('RefScore', model_time))
             logger.info(f"[MOS模型初始化] ✓ RefScore 模型加载成功 (耗时: {model_time:.2f}s)")
@@ -1735,9 +1861,9 @@ class ParallelMOSCompute:
             logger.error(f"[MOS模型初始化] ✗ RefScore 模型加载失败: {e}")
 
         try:
-            logger.info("[MOS模型初始化] [5/7] 正在加载 WER 模型 (WeNet)...")
+            logger.info("[MOS模型初始化] 正在加载 WER 模型 (WeNet)...")
             model_start = time.time()
-            self.models['wer'] = OptimizedWerScore()
+            self.models['wer'] = WerScore()
             model_time = time.time() - model_start
             init_stats['success'].append(('WER', model_time))
             logger.info(f"[MOS模型初始化] ✓ WER 模型加载成功 (耗时: {model_time:.2f}s)")
@@ -1746,9 +1872,9 @@ class ParallelMOSCompute:
             logger.error(f"[MOS模型初始化] ✗ WER 模型加载失败: {e}")
 
         try:
-            logger.info("[MOS模型初始化] [6/7] 正在加载 TCF 模型 (音色还原度，6个子模型)...")
+            logger.info("[MOS模型初始化] 正在加载 TCF 模型 (音色还原度，6个子模型)...")
             model_start = time.time()
-            self.models['tcf'] = OptimizedToneColorFidelityScore()
+            self.models['tcf'] = ToneColorFidelityScore()
             model_time = time.time() - model_start
             init_stats['success'].append(('TCF', model_time))
             logger.info(f"[MOS模型初始化] ✓ TCF 模型加载成功 (耗时: {model_time:.2f}s)")
@@ -1762,7 +1888,7 @@ class ParallelMOSCompute:
         logger.info("[MOS模型初始化] === UTMOS模型初始化 ===")
         try:
             if UTMOS_AVAILABLE:
-                logger.info("[MOS模型初始化] [7/7] 正在加载 UTMOS 模型...")
+                logger.info("[MOS模型初始化] 正在加载 UTMOS 模型...")
                 model_start = time.time()
                 self.models['utmos'] = UTMOSCore()
                 model_time = time.time() - model_start
@@ -1777,6 +1903,20 @@ class ParallelMOSCompute:
             import traceback
             logger.error(f"[MOS模型初始化] UTMOS错误详情: {traceback.format_exc()}")
 
+        # DNSMOS-C / DNSMOSPro（6 个子指标，逐个加载，任一失败不阻断其余）
+        logger.info("[MOS模型初始化] === DNSMOS-C / DNSMOSPro 模型初始化 ===")
+        for variant, ckpt_root, ckpt_subdir in DNSMOSC_PRO_VARIANTS:
+            try:
+                logger.info(f"[MOS模型初始化] 正在加载 {variant} ({ckpt_root}/{ckpt_subdir})...")
+                model_start = time.time()
+                self.models[variant] = DnsmosCProScore(variant, ckpt_root, ckpt_subdir)
+                model_time = time.time() - model_start
+                init_stats['success'].append((variant, model_time))
+                logger.info(f"[MOS模型初始化] ✓ {variant} 模型加载成功 (耗时: {model_time:.2f}s)")
+            except Exception as e:
+                init_stats['failed'].append((variant, str(e)))
+                logger.error(f"[MOS模型初始化] ✗ {variant} 模型加载失败: {e}")
+
         # 汇总统计
         total_time = time.time() - self._init_start_time
         logger.info("=" * 60)
@@ -1790,20 +1930,117 @@ class ParallelMOSCompute:
         logger.info(f"[MOS模型初始化] 当前已加载模型: {list(self.models.keys())}")
         logger.info("=" * 60)
 
+        with self._models_lock:
+            self._models_loaded = True
+            self._idle_unloaded = False
+
         return init_stats
-    
+
+    # ── 模型生命周期：闲时卸载 / 按需重载 ──────────────
+    def unload_all_models(self) -> None:
+        """
+        闲时释放策略：把所有已加载模型实例从显存卸载（销毁实例+清空缓存）。
+        真正释放模型权重占用的显存（而非仅清缓存碎片），适用于长期空闲场景。
+        下次评分任务到来时由 ensure_models_loaded() 按需重新加载（有冷启动延迟）。
+        """
+        with self._models_lock:
+            if not self.models:
+                logger.info("[闲时释放] 模型未加载，无需卸载")
+                return
+            loaded_names = list(self.models.keys())
+            logger.info(f"[闲时释放] 开始卸载 {len(loaded_names)} 个模型: {loaded_names}")
+            # 销毁模型实例，触发显存释放
+            for name in list(self.models.keys()):
+                try:
+                    inst = self.models.pop(name, None)
+                    # 部分模型持有大张量，显式删除引用加速GC
+                    del inst
+                except Exception as e:
+                    logger.warning(f"[闲时释放] 卸载模型 {name} 异常: {e}")
+            self.models.clear()
+            self._models_loaded = False
+            self._idle_unloaded = True
+
+        # 显存清理（在锁外执行，避免长时间持锁）
+        try:
+            import gc
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                allocated_mb = torch.cuda.memory_allocated() / 1024 ** 2
+                logger.info(f"[闲时释放] ✓ 卸载完成，当前显存占用: {allocated_mb:.1f}MB")
+        except Exception as e:
+            logger.warning(f"[闲时释放] 显存清理异常: {e}")
+
+    def ensure_models_loaded(self) -> None:
+        """
+        评分任务前确保模型已加载。
+        - 若被闲时卸载过（_idle_unloaded），重新加载全部模型
+        - 多卡模式下，重载前先选择最闲卡并set_device，使模型加载到该卡
+        """
+        with self._models_lock:
+            already = self._models_loaded and bool(self.models)
+        if already:
+            return
+
+        logger.info("[模型加载] 检测到模型未加载（闲时卸载或首任务），开始重新加载...")
+        # 多卡模式：重载前选最闲卡
+        if self._multi_gpu_enabled:
+            gpu_id = self._select_task_device()
+            if gpu_id >= 0:
+                self._active_gpu_id = gpu_id
+                logger.info(f"[模型加载] 多卡模式，模型将加载到 GPU{gpu_id}")
+        self.init_models()
+
+    def _ensure_sam_judge(self):
+        """按需构造 SAM-Judge 模型（勾选该指标的任务首次评分时调用）。
+
+        - 专用锁只串行化 sam_judge 自身的重复构造，不持 _models_lock
+          （构造 ~14s，持主锁会阻塞并行的 ensure_models_loaded/unload）。
+        - 调用方须先执行 ensure_models_loaded()，保证多卡场景下
+          与其他模型落在同一张「最闲卡」。
+        - 构造失败向上抛，由 compute_sam_judge 捕获后补零降级；
+          失败不缓存——下次任务会重试而不是永久禁用。
+        """
+        with self._sam_judge_lock:
+            if 'sam_judge' not in self.models:
+                if not SAM_JUDGE_AVAILABLE:
+                    raise ImportError("sam_audio 未安装，SAM-Audio Judge 评分不可用")
+                logger.info("[SAM-Judge] 首次使用，按需加载模型...")
+                self.models['sam_judge'] = SamJudgeScore()
+            return self.models['sam_judge']
+
+    def _ensure_snr_metrics(self):
+        """按需构造 SNR 成分分析客户端（8391 HTTP 客户端，构造即返回）。
+
+        与 sam_judge 不同，这里不加载任何本地权重——模型住在 8391 进程。
+        8391 未运行时构造成功但首次调用抛错，由 compute_snr_metrics 捕获
+        后逐文件降级为 None（设计文档 V6 降级路径）。失败不缓存原因：
+        服务中途启动即可恢复。
+        """
+        with self._sam_judge_lock:   # 复用同一把懒构造锁（仅串行化构造，开销可忽略）
+            if 'snr_metrics' not in self.models:
+                if not SNR_METRICS_AVAILABLE:
+                    raise ImportError("snr_metrics 未导入，SNR 成分分析不可用")
+                self.models['snr_metrics'] = SnrMetrics()
+            return self.models['snr_metrics']
+
     def compute_all_no_ref(self, audio_files: List[str], selected_metrics: Optional[List[str]] = None) -> Dict:
         """
-        顺序计算所有无参考指标（NISQA / DNSMOS / Scoreq / UTMOS）。
+        并行计算所有无参考指标（NISQA / DNSMOS / Scoreq / UTMOS 四路并行）
 
-        设计决策：顶层顺序调用各评分器，各评分器内部通过 get_shared_executor()
-        实现文件级并行。这避免了双重线程池嵌套导致的资源争用和潜在死锁。
-        由于各评分器都是GPU密集型操作，顶层串行化不会显著增加总耗时。
+        优化策略:
+        1. NISQA/DNSMOS/Scoreq/UTMOS全部同时并行
+        2. NISQA内部批处理已由自身优化
+        3. DNSMOS内部批处理（段级batch）已由自身优化
         """
+        # 闲时释放后首任务按需重载；多卡模式下选最闲卡
+        self.ensure_models_loaded()
         file_num = len(audio_files)
 
         if selected_metrics is None:
-            selected_metrics = ['dnsmos', 'nisqa', 'scoreq', 'utmos']
+            selected_metrics = ['dnsmos', 'nisqa', 'scoreq', 'utmos'] + list(DNSMOSC_PRO_DEFAULT_KEYS)
 
         metric_defaults = {
             'nisqa': lambda: {'mos_pred': [0.0]*file_num, 'noi_pred': [0.0]*file_num,
@@ -1813,44 +2050,121 @@ class ParallelMOSCompute:
                                'BAK': [0.0]*file_num, 'P808_MOS': [0.0]*file_num},
             'scoreq': lambda: {'scoreq': [0.0]*file_num},
             'utmos':  lambda: {'utmos': [0.0]*file_num},
+            'sam_judge': lambda: {'judge_overall': [0.0]*file_num, 'judge_recall': [0.0]*file_num,
+                                  'judge_precision': [0.0]*file_num, 'judge_faithfulness': [0.0]*file_num},
+            # SNR 成分分析：None 哨兵（0 dB 合法，不可走 0.0=失败通道）
+            'snr_metrics': lambda: {k: [None]*file_num for k in SNR_RESULT_KEYS},
         }
+        # DNSMOS-C / DNSMOSPro 子指标：选择键 == 结果键，单值列表
+        for vk, _, _ in DNSMOSC_PRO_VARIANTS:
+            metric_defaults[vk] = (lambda k: (lambda: {k: [0.0]*file_num}))(vk)
 
-        results = {}
-        logger.info(f"[无参考评分] 顺序计算: {selected_metrics}")
+        # 定义各个指标的计算闭包
+        def compute_nisqa():
+            if 'nisqa' not in selected_metrics or 'nisqa' not in self.models:
+                return metric_defaults['nisqa']()
+            try:
+                return self.models['nisqa'].get_mos(audio_files)
+            except Exception as e:
+                print(f"NISQA计算失败: {e}")
+                return metric_defaults['nisqa']()
 
-        # NISQA（GPU批处理）
+        def compute_dnsmos():
+            if 'dnsmos' not in selected_metrics or 'dnsmos' not in self.models:
+                return metric_defaults['dnsmos']()
+            try:
+                return self.models['dnsmos'].get_mos(audio_files)
+            except Exception as e:
+                print(f"DNSMOS计算失败: {e}")
+                return metric_defaults['dnsmos']()
+
+        def compute_scoreq():
+            if 'scoreq' not in selected_metrics or 'scoreq' not in self.models:
+                return metric_defaults['scoreq']()
+            try:
+                return self.models['scoreq'].get_mos(audio_files)
+            except Exception as e:
+                print(f"Scoreq计算失败: {e}")
+                return metric_defaults['scoreq']()
+
+        def compute_utmos():
+            if 'utmos' not in selected_metrics or 'utmos' not in self.models:
+                return metric_defaults['utmos']()
+            try:
+                return self.models['utmos'].predict_files(audio_files)
+            except Exception as e:
+                print(f"UTMOS计算失败: {e}")
+                return metric_defaults['utmos']()
+
+        def compute_sam_judge():
+            if 'sam_judge' not in selected_metrics:
+                return metric_defaults['sam_judge']()
+            try:
+                # 先走幂等的 ensure_models_loaded（多卡选最闲卡），再按需构造
+                self.ensure_models_loaded()
+                model = self._ensure_sam_judge()
+                return model.get_mos(audio_files)
+            except Exception as e:
+                print(f"SAM-Judge计算失败: {e}")
+                return metric_defaults['sam_judge']()
+
+        def compute_snr_metrics():
+            if 'snr_metrics' not in selected_metrics:
+                return metric_defaults['snr_metrics']()
+            try:
+                model = self._ensure_snr_metrics()
+                return model.get_mos(audio_files)
+            except Exception as e:
+                # 8391 不可用/部分调用失败 → 全列 None 降级，其余指标不受影响（V6）
+                print(f"SNR成分分析计算失败: {e}")
+                return metric_defaults['snr_metrics']()
+
+        # DNSMOS-C / DNSMOSPro 子指标闭包工厂
+        def _make_compute_dnsmosc_pro(vk):
+            def _compute():
+                if vk not in selected_metrics or vk not in self.models:
+                    return metric_defaults[vk]()
+                try:
+                    return self.models[vk].get_mos(audio_files)
+                except Exception as e:
+                    print(f"{vk}计算失败: {e}")
+                    return metric_defaults[vk]()
+            return _compute
+
+        compute_dnsmosc_pro = {vk: _make_compute_dnsmosc_pro(vk) for vk, _, _ in DNSMOSC_PRO_VARIANTS}
+
+        # 各路并行提交到共享线程池
+        logger.info(f"[并行无参考] 开始并行计算: {selected_metrics}")
+        futures = {}
         if 'nisqa' in selected_metrics and 'nisqa' in self.models:
-            try:
-                results.update(self.models['nisqa'].get_mos(audio_files))
-            except Exception as e:
-                logger.error(f"NISQA计算失败: {e}")
-                results.update(metric_defaults['nisqa']())
-
-        # DNSMOS（内部段级批处理）
+            futures['nisqa'] = self.executor.submit(compute_nisqa)
         if 'dnsmos' in selected_metrics and 'dnsmos' in self.models:
-            try:
-                results.update(self.models['dnsmos'].get_mos(audio_files))
-            except Exception as e:
-                logger.error(f"DNSMOS计算失败: {e}")
-                results.update(metric_defaults['dnsmos']())
-
-        # Scoreq（内部共享线程池并行）
+            futures['dnsmos'] = self.executor.submit(compute_dnsmos)
         if 'scoreq' in selected_metrics and 'scoreq' in self.models:
-            try:
-                results.update(self.models['scoreq'].get_mos(audio_files))
-            except Exception as e:
-                logger.error(f"Scoreq计算失败: {e}")
-                results.update(metric_defaults['scoreq']())
-
-        # UTMOS
+            futures['scoreq'] = self.executor.submit(compute_scoreq)
         if 'utmos' in selected_metrics and 'utmos' in self.models:
-            try:
-                results.update(self.models['utmos'].predict_files(audio_files))
-            except Exception as e:
-                logger.error(f"UTMOS计算失败: {e}")
-                results.update(metric_defaults['utmos']())
+            futures['utmos'] = self.executor.submit(compute_utmos)
+        # 懒加载：首次勾选时 self.models 尚无实例，由 compute_sam_judge 内部按需构造
+        if 'sam_judge' in selected_metrics:
+            futures['sam_judge'] = self.executor.submit(compute_sam_judge)
+        # SNR 成分分析：8391 客户端懒构造（内部自带并发护栏，串行逐文件）
+        if 'snr_metrics' in selected_metrics:
+            futures['snr_metrics'] = self.executor.submit(compute_snr_metrics)
+        # 6 个子指标各自独立提交
+        for vk, _, _ in DNSMOSC_PRO_VARIANTS:
+            if vk in selected_metrics and vk in self.models:
+                futures[vk] = self.executor.submit(compute_dnsmosc_pro[vk])
 
-        # 确保未计算的指标有默认值
+        # 收集结果
+        results = {}
+        for name, future in futures.items():
+            try:
+                results.update(future.result())
+            except Exception as e:
+                logger.error(f"{name}计算异常: {e}")
+                results.update(metric_defaults[name]())
+
+        # 确保未提交的指标有默认值
         for m in selected_metrics:
             defaults = metric_defaults[m]()
             for k, v in defaults.items():
@@ -1859,13 +2173,15 @@ class ParallelMOSCompute:
 
         return results
     
-    def compute_all_with_ref(self, audio_files: List[str], ref_dir: str, selected_metrics: Optional[List[str]] = None) -> Dict:
+    def compute_all_with_ref(self, audio_files: List[str], ref_dir: str, selected_metrics: Optional[List[str]] = None, precomputed_wer: Optional[Dict[str, Tuple[float, float]]] = None) -> Dict:
         """
-        顺序计算所有有参考指标（RefScore / WER / TCF）。
+        并行计算所有有参考指标（RefScore / WER / TCF 三路并行）
 
-        设计决策：顶层顺序调用各评分器，各评分器内部通过 get_shared_executor()
-        实现文件级并行。这避免了双重线程池嵌套导致的资源争用和潜在死锁。
+        Args:
+            precomputed_wer: 本任务预检测阶段产出的 WER 缓存，按任务隔离传入避免全局污染。
         """
+        # 闲时释放后首任务按需重载；多卡模式下选最闲卡
+        self.ensure_models_loaded()
         results = {}
         file_num = len(audio_files)
         defaults = {}
@@ -1875,14 +2191,16 @@ class ParallelMOSCompute:
             selected_metrics = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf']
 
         metrics = selected_metrics.copy()
-        logger.info(f"[有参考评分] 顺序计算: {metrics}")
+        logger.info(f"[compute_all_with_ref] 并行计算有参考指标: {metrics}")
 
         need_ref = any(m in metrics for m in ['pesq', 'stoi', 'sisdr'])
         need_wer = 'wer' in metrics
         need_tcf = 'tcf' in metrics
 
-        # RefScore (PESQ/STOI/SISDR) — 内部共享线程池并行
-        if need_ref and 'ref_score' in self.models:
+        # 任务闭包
+        def _compute_ref():
+            if not need_ref or 'ref_score' not in self.models:
+                return {}
             try:
                 ref_scores = self.models['ref_score'].get_mos(audio_files, ref_dir)
                 if 'pesq' not in metrics and 'pesq' in ref_scores:
@@ -1891,38 +2209,205 @@ class ParallelMOSCompute:
                     ref_scores.pop('STOI', None)
                 if 'sisdr' not in metrics and 'SISDR' in ref_scores:
                     ref_scores.pop('SISDR', None)
-                results.update(ref_scores)
+                return ref_scores
             except Exception as e:
                 logger.error(f"RefScore计算失败: {e}")
+                return {}
+
+        def _compute_wer():
+            if not need_wer or 'wer' not in self.models:
+                return {}
+            try:
+                return self.models['wer'].get_wer(audio_files, ref_dir=ref_dir, precomputed_wer=precomputed_wer)
+            except Exception as e:
+                logger.error(f"WER计算失败: {e}")
+                return {}
+
+        def _compute_tcf():
+            if not need_tcf or 'tcf' not in self.models:
+                return {}
+            try:
+                return self.models['tcf'].get_mos(audio_files, ref_dir)
+            except Exception as e:
+                logger.error(f"TCF计算失败: {e}")
+                return {}
+
+        # 三路并行提交到共享线程池
+        ref_future = self.executor.submit(_compute_ref)
+        wer_future = self.executor.submit(_compute_wer) if need_wer else None
+        tcf_future = self.executor.submit(_compute_tcf) if need_tcf else None
+
+        # 收集结果（ref总在最前面，但实际计算是并行的）
+        ref_result = ref_future.result()
+        results.update(ref_result)
         if need_ref and 'STOI' not in results:
             defaults.update({'STOI': [0.0]*file_num, 'SISDR': [0.0]*file_num, 'pesq': [0.0]*file_num})
 
-        # WER — 内部共享线程池并行
-        if need_wer and 'wer' in self.models:
-            try:
-                results.update(self.models['wer'].get_wer(audio_files, ref_dir=ref_dir))
-            except Exception as e:
-                logger.error(f"WER计算失败: {e}")
-        if need_wer and 'wer' not in results:
-            defaults.update({'wer': [0.0]*file_num, 'wcorr': [0.0]*file_num})
+        if wer_future:
+            wer_result = wer_future.result()
+            results.update(wer_result)
+            if 'wer' not in results:
+                defaults.update({'wer': [0.0]*file_num, 'wcorr': [0.0]*file_num})
 
-        # TCF — 内部共享线程池并行
-        if need_tcf and 'tcf' in self.models:
-            try:
-                results.update(self.models['tcf'].get_mos(audio_files, ref_dir))
-            except Exception as e:
-                logger.error(f"TCF计算失败: {e}")
-        if need_tcf and 'tcf' not in results:
-            defaults.update({'tcf': [0.0]*file_num})
+        if tcf_future:
+            tcf_result = tcf_future.result()
+            results.update(tcf_result)
+            if 'tcf' not in results:
+                defaults.update({'tcf': [0.0]*file_num})
 
         results.update({k: v for k, v in defaults.items() if k not in results})
 
-        logger.debug(f"[有参考评分] 返回结果键: {list(results.keys())}")
+        print(f"[compute_all_with_ref] 最终结果(填充前): {results}")
+        
+        # 确保有默认值 - 只填充缺失的键，不覆盖已有值
+        if any(m in metrics for m in ['pesq', 'stoi', 'sisdr']):
+            if 'STOI' not in results:
+                results['STOI'] = [0.0]*file_num
+            if 'SISDR' not in results:
+                results['SISDR'] = [0.0]*file_num
+            if 'pesq' not in results:
+                results['pesq'] = [0.0]*file_num
+        if 'wer' in metrics:
+            if 'wer' not in results:
+                results['wer'] = [0.0]*file_num
+            if 'wcorr' not in results:
+                results['wcorr'] = [0.0]*file_num
+        if 'tcf' in metrics and 'tcf' not in results:
+            results['tcf'] = [0.0]*file_num
+
+        print(f"[compute_all_with_ref] 返回结果: {results}")
         return results
     
     def compute_final_scores(self, results: Dict, audio_files: List[str], has_reference: bool, selected_metrics: Optional[List[str]] = None) -> List[float]:
-        """计算最终得分 — 委托给统一的 compute_final_mos_scores() 确保公式一致性"""
-        return compute_final_mos_scores(results, audio_files, has_reference, selected_metrics)
+        """计算最终得分 - 使用字典键名访问，确保正确的指标映射，支持动态计算项目
+
+        关键规则：
+        - 有参考指标（pesq/stoi/sisdr/wer/tcf）中，如果某个指标值为0且未找到参考，则不参与final score计算
+        - 无参考指标始终参与计算
+        - 加权策略：每个参与计算的指标按 METRIC_RELIABILITY 给的可靠度加权（归一化），
+          而非等权均值。可靠度来源于客观指标与主观 MOS 的相关性（见 METRIC_RELIABILITY 注释）。
+          计算指标可由用户自由勾选子集，运行时仅对「已选中且实际产出非0值」的指标归一化加权。
+        """
+        file_num = len(audio_files)
+        final_scores = []
+
+        # 如果没有指定计算项目，使用默认全部
+        if selected_metrics is None:
+            selected_metrics = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos'] + list(DNSMOSC_PRO_DEFAULT_KEYS)
+
+        # 安全的获取指标值
+        def get_value(key, idx, default=0.0):
+            if key in results and idx < len(results[key]):
+                val = results[key][idx]
+                return float(val) if isinstance(val, (int, float)) else default
+            return default
+
+        # 可靠度查询
+        def rel(key: str) -> float:
+            return METRIC_RELIABILITY.get(key, METRIC_RELIABILITY_DEFAULT)
+
+        for i in range(file_num):
+            pairs: List[Tuple[float, float]] = []  # (归一化后分数, 可靠度权重)
+
+            # NISQA指标 (0-5)；v != 0.0 统一剔除失败补零（2026-11-21 P0-4 口径）
+            if 'nisqa' in selected_metrics:
+                for k in ('mos_pred', 'noi_pred', 'dis_pred', 'col_pred', 'loud_pred'):
+                    v = get_value(k, i)
+                    if v is not None and v != 0.0:
+                        pairs.append((v, rel(k)))
+
+            # DNSMOS指标 (0-5)
+            if 'dnsmos' in selected_metrics:
+                for k in ('OVRL', 'SIG', 'BAK', 'P808_MOS'):
+                    v = get_value(k, i)
+                    if v is not None and v != 0.0:
+                        pairs.append((v, rel(k)))
+
+            # ScoreQ (0-5)
+            if 'scoreq' in selected_metrics:
+                v = get_value('scoreq', i)
+                if v is not None and v != 0.0:
+                    pairs.append((v, rel('scoreq')))
+
+            # UTMOS (0-5)
+            if 'utmos' in selected_metrics:
+                v = get_value('utmos', i)
+                if v is not None and v != 0.0:
+                    pairs.append((v, rel('utmos')))
+
+            # SAM-Audio Judge（恒等口径，1~5 MOS 分）——补测主观相关性前，
+            # 仅 judge_overall 计入加权：0.5 兜底 × 四维 = 2.0 总权重牵引过大，
+            # 且 recall/precision/faithfulness 与 overall 高度相关。
+            # 其余三维照常输出到结果，只是不进综合分。
+            if 'sam_judge' in selected_metrics:
+                v = get_value('judge_overall', i)
+                # 可靠度已归零（实测不相关）：权重 0 不追加 pair，
+                # 避免极端情况下混入 _weighted_mean 的等权退化分支
+                if v is not None and v != 0.0 and rel('judge_overall') > 0:
+                    pairs.append((v, rel('judge_overall')))
+
+            # DNSMOS-C / DNSMOSPro 子指标（1~5 MOS 分，直接并入加权）
+            for vk, _, _ in DNSMOSC_PRO_VARIANTS:
+                if vk in selected_metrics:
+                    v = get_value(vk, i)
+                    if v is not None and v != 0.0:
+                        pairs.append((v, rel(vk)))
+
+            # 有参考指标 — 只有has_reference=True且值非0时参与计算
+            if has_reference:
+                # STOI: -1~1 映射到 0-5（值>0才参与）
+                if 'stoi' in selected_metrics:
+                    stoi = get_value('STOI', i)
+                    if stoi is not None and stoi != 0.0:
+                        pairs.append(((stoi + 1) * 2.5, rel('STOI')))
+
+                # SISDR: 使用sigmoid归一化到0-5（值>0才参与）
+                # 与 compute_final_mos_scores 统一：5 / (1 + exp(-sisdr/10))
+                if 'sisdr' in selected_metrics:
+                    sisdr = get_value('SISDR', i)
+                    if sisdr is not None and sisdr != 0.0:
+                        pairs.append((5 / (1 + np.exp(-sisdr/10)), rel('SISDR')))
+
+                # PESQ: 经mos_lqo映射到0-5（值>0才参与）
+                # 与 compute_final_mos_scores 统一：(mos_lqo - 1) * (5 / 3.64)
+                if 'pesq' in selected_metrics:
+                    pesq = get_value('pesq', i)
+                    if pesq is not None and pesq != 0.0:
+                        mos_lqo = 0.999 + 4 / (1 + np.exp(-1.4945 * pesq + 4.6607))
+                        pairs.append(((mos_lqo - 1) * (5 / 3.64), rel('pesq')))
+
+                # WER: 0-1 映射到 0-5 (越低越好)（值>0才参与）
+                if 'wer' in selected_metrics:
+                    wer = get_value('wer', i)
+                    if wer is not None and wer != 0.0:
+                        pairs.append(((1 - wer) * 5, rel('wer')))
+
+                    # WCORR: 0-1 映射到 0-5
+                    wcorr = get_value('wcorr', i)
+                    if wcorr is not None and wcorr != 0.0:
+                        pairs.append((wcorr * 5, rel('wcorr')))
+
+                # TCF: 0-1 映射到 0-5（值>0才参与）
+                if 'tcf' in selected_metrics:
+                    tcf = get_value('tcf', i)
+                    if tcf is not None and tcf != 0.0:
+                        pairs.append((tcf * 5, rel('tcf')))
+
+            # 计算最终得分（可靠度归一化加权均值）
+            # 2026-11-21 评审修复（P0-4）：全部指标缺失时返回 None 而非 0.0
+            if not pairs:
+                final_scores.append(None)
+                continue
+            tmp = _weighted_mean(pairs)
+
+            # 打印调试信息
+            logger.debug(f"FinalScore计算 - 文件{i}: has_ref={has_reference}, 选择项目={selected_metrics}")
+            logger.debug(f"  有效指标({len(pairs)}个): {[(f'{s:.2f}', f'{w:.3f}') for s, w in pairs]}")
+            logger.debug(f"  最终得分: {tmp:.2f}")
+
+            final_scores.append(tmp)
+
+        return final_scores
     
     def get_performance_report(self) -> Dict:
         """获取性能报告"""
@@ -1934,14 +2419,15 @@ class ParallelMOSCompute:
 
 
 # 全局并行计算实例
-parallel_compute = ParallelMOSCompute(max_workers=4)
+mos_compute = MOSCompute(max_workers=4)
 
 
-def compute_mos_scores_optimized(
+def compute_mos_scores(
     audio_files: List[str],
     ref_dir: str,
     has_reference: bool = True,
-    selected_metrics: Optional[List[str]] = None
+    selected_metrics: Optional[List[str]] = None,
+    precomputed_wer: Optional[Dict[str, Tuple[float, float]]] = None
 ) -> Dict:
     """
     优化版MOS分数计算入口
@@ -1951,22 +2437,23 @@ def compute_mos_scores_optimized(
         ref_dir: 参考音频目录
         has_reference: 是否有参考音频
         selected_metrics: 用户选择的计算项目列表
+        precomputed_wer: 本任务预检测阶段产出的 WER 缓存，按任务隔离传入避免全局污染。
 
     Returns:
         评分结果字典
     """
     # 确保模型已初始化
-    print(f"[compute_mos_scores_optimized] 检查模型状态，当前models: {list(parallel_compute.models.keys())}")
-    if not parallel_compute.models:
-        print("[compute_mos_scores_optimized] 模型未初始化，调用init_models...")
-        parallel_compute.init_models()
-        print(f"[compute_mos_scores_optimized] init_models完成，当前models: {list(parallel_compute.models.keys())}")
+    print(f"[compute_mos_scores] 检查模型状态，当前models: {list(mos_compute.models.keys())}")
+    if not mos_compute.models:
+        print("[compute_mos_scores] 模型未初始化，调用init_models...")
+        mos_compute.init_models()
+        print(f"[compute_mos_scores] init_models完成，当前models: {list(mos_compute.models.keys())}")
     else:
-        print("[compute_mos_scores_optimized] 模型已初始化，跳过init_models")
+        print("[compute_mos_scores] 模型已初始化，跳过init_models")
 
     # 如果没有指定计算项目，使用默认全部
     if selected_metrics is None:
-        selected_metrics = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos']
+        selected_metrics = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos'] + list(DNSMOSC_PRO_DEFAULT_KEYS)
 
     # 预热音频缓存：将所有测试音频+参考音频一次性加载到缓存
     logger.info(f"[音频缓存] 预热缓存：{len(audio_files)}个测试文件")
@@ -1982,64 +2469,145 @@ def compute_mos_scores_optimized(
     results = {}
     file_num = len(audio_files)
 
-    # 计算无参考和有参考指标（顶层并行：两组指标互不依赖，使用独立的小线程池）
-    no_ref_metrics = [m for m in selected_metrics if m in ['dnsmos', 'nisqa', 'scoreq', 'utmos']]
-    ref_metrics = [m for m in selected_metrics if m in ['pesq', 'stoi', 'sisdr', 'wer', 'tcf']] if has_reference else []
-
-    # 使用独立的2线程池做顶层并行（与评分器内部共享池分离，避免嵌套死锁）
-    _top_futures = {}
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='mos_top_') as _top_pool:
-        if no_ref_metrics:
-            _top_futures['no_ref'] = _top_pool.submit(
-                parallel_compute.compute_all_no_ref, audio_files, no_ref_metrics
-            )
-        if ref_metrics:
-            _top_futures['with_ref'] = _top_pool.submit(
-                parallel_compute.compute_all_with_ref, audio_files, ref_dir, ref_metrics
-            )
-
-        # 收集无参考结果
-        if 'no_ref' in _top_futures:
-            try:
-                results.update(_top_futures['no_ref'].result())
-            except Exception as e:
-                logger.error(f"无参考指标计算异常: {e}")
-
-        # 收集有参考结果
-        if 'with_ref' in _top_futures:
-            try:
-                ref_results = _top_futures['with_ref'].result()
-                logger.info(f"[MOS计算] 有参考指标计算完成，共 {len(ref_results)} 个指标")
-                results.update(ref_results)
-            except Exception as e:
-                logger.error(f"有参考指标计算异常: {e}")
-
-    # 填充未计算指标的默认值
-    if not no_ref_metrics:
+    # 计算无参考指标(并行)
+    no_ref_metrics = [m for m in selected_metrics if m in NO_REF_METRICS]
+    if no_ref_metrics:
+        no_ref_results = mos_compute.compute_all_no_ref(audio_files, no_ref_metrics)
+        results.update(no_ref_results)
+    else:
+        # 填充0值
         results.update({
             'OVRL': [0.0]*file_num, 'SIG': [0.0]*file_num, 'BAK': [0.0]*file_num, 'P808_MOS': [0.0]*file_num,
             'mos_pred': [0.0]*file_num, 'noi_pred': [0.0]*file_num, 'dis_pred': [0.0]*file_num,
             'col_pred': [0.0]*file_num, 'loud_pred': [0.0]*file_num,
-            'scoreq': [0.0]*file_num, 'utmos': [0.0]*file_num
+            'scoreq': [0.0]*file_num, 'utmos': [0.0]*file_num,
+            'judge_overall': [0.0]*file_num, 'judge_recall': [0.0]*file_num,
+            'judge_precision': [0.0]*file_num, 'judge_faithfulness': [0.0]*file_num,
+            **{k: [None]*file_num for k in SNR_RESULT_KEYS}   # None 哨兵口径
         })
-    if not has_reference or not ref_metrics:
+
+    # 计算有参考指标(并行)
+    print(f"[compute_mos_scores] has_reference={has_reference}, selected_metrics={selected_metrics}")
+    if has_reference:
+        ref_metrics = [m for m in selected_metrics if m in ['pesq', 'stoi', 'sisdr', 'wer', 'tcf']]
+        print(f"[compute_mos_scores] ref_metrics={ref_metrics}")
+        if ref_metrics:
+            logger.info(f"[MOS计算] 开始计算有参考指标: {ref_metrics}")
+            ref_results = mos_compute.compute_all_with_ref(audio_files, ref_dir, ref_metrics, precomputed_wer=precomputed_wer)
+            logger.info(f"[MOS计算] 有参考指标计算完成，共 {len(ref_results)} 个指标")
+            results.update(ref_results)
+        else:
+            print(f"[compute_mos_scores] 无参考指标需要计算，填充0值")
+            # 填充0值
+            results.update({
+                'STOI': [0.0]*file_num, 'SISDR': [0.0]*file_num, 'pesq': [0.0]*file_num,
+                'wer': [0.0]*file_num, 'wcorr': [0.0]*file_num, 'tcf': [0.0]*file_num
+            })
+    else:
+        print(f"[compute_mos_scores] 无参考音频，填充0值")
+        # 填充0值
         results.update({
             'STOI': [0.0]*file_num, 'SISDR': [0.0]*file_num, 'pesq': [0.0]*file_num,
             'wer': [0.0]*file_num, 'wcorr': [0.0]*file_num, 'tcf': [0.0]*file_num
         })
 
     # 计算最终得分
-    final_scores = parallel_compute.compute_final_scores(results, audio_files, has_reference, selected_metrics)
+    final_scores = mos_compute.compute_final_scores(results, audio_files, has_reference, selected_metrics)
     results['final_scores'] = final_scores
 
     return results
 
 
+def compute_final_mos_scores(results: Dict, audio_files: List[str], has_reference: bool,
+                             selected_metrics: Optional[List[str]] = None,
+                             weights: Optional[Dict] = None) -> List[float]:
+    """统一最终得分计算（与原版 mos_calculator.py / mos.py 内联公式保持一致）
+
+    与 MOSCompute.compute_final_scores 的差异：PESQ 与 SISDR 的归一化
+    采用原版公式，确保优化版与原版给出一致的最终分。
+      - SISDR: 5 / (1 + exp(-sisdr / 10))
+      - PESQ:  mos_lqo = 0.999 + 4/(1+exp(-1.4945*pesq+4.6607))，
+               再 (mos_lqo - 1) * (5 / 3.64)
+    """
+    if selected_metrics is None:
+        selected_metrics = ['pesq', 'stoi', 'sisdr', 'wer', 'tcf', 'dnsmos', 'nisqa', 'scoreq', 'utmos'] + list(DNSMOSC_PRO_DEFAULT_KEYS)
+    file_num = len(audio_files)
+
+    def _gv(key, idx):
+        # 2026-11-21 评审修复（P0-4）：缺失/失败的指标返回 None 而非 0.0。
+        # 原实现把「计算失败」当「音质极差 0 分」计入加权综合分，
+        # 一次模型 OOM 可让整批文件综合分凭空掉 1.2 分且无任何标记。
+        if key in results and idx < len(results[key]):
+            val = results[key][idx]
+            return float(val) if isinstance(val, (int, float)) else None
+        return None
+
+    def _rel(key: str) -> float:
+        return METRIC_RELIABILITY.get(key, METRIC_RELIABILITY_DEFAULT)
+
+    final_scores = []
+    for i in range(file_num):
+        pairs: List[Tuple[float, float]] = []  # (归一化后分数, 可靠度权重)
+        # v != 0.0 统一剔除失败补零（2026-11-21 P0-4 口径）
+        if 'nisqa' in selected_metrics:
+            pairs.extend([(v, _rel(k)) for k in ['mos_pred', 'noi_pred', 'dis_pred', 'col_pred', 'loud_pred']
+                          if (v := _gv(k, i)) is not None and v != 0.0])
+        if 'dnsmos' in selected_metrics:
+            pairs.extend([(v, _rel(k)) for k in ['OVRL', 'SIG', 'BAK', 'P808_MOS']
+                          if (v := _gv(k, i)) is not None and v != 0.0])
+        if 'scoreq' in selected_metrics:
+            v = _gv('scoreq', i)
+            if v is not None and v != 0.0:
+                pairs.append((v, _rel('scoreq')))
+        if 'utmos' in selected_metrics:
+            v = _gv('utmos', i)
+            if v is not None and v != 0.0:
+                pairs.append((v, _rel('utmos')))
+        # SAM-Audio Judge（恒等口径）：补测主观相关性前仅 judge_overall 计入加权
+        # （0.5×4 维牵引过大且三维间高度相关），其余三维只出分不计权
+        if 'sam_judge' in selected_metrics:
+            v = _gv('judge_overall', i)
+            # 可靠度已归零（实测不相关）：权重 0 不追加 pair，
+            # 避免极端情况下混入 _weighted_mean 的等权退化分支
+            if v is not None and v != 0.0 and _rel('judge_overall') > 0:
+                pairs.append((v, _rel('judge_overall')))
+        # DNSMOS-C / DNSMOSPro 子指标：已是 1~5 MOS 分，直接并入加权
+        for vk, _, _ in DNSMOSC_PRO_VARIANTS:
+            if vk in selected_metrics:
+                v = _gv(vk, i)
+                if v is not None and v != 0.0:
+                    pairs.append((v, _rel(vk)))
+        if has_reference:
+            stoi = _gv('STOI', i)
+            if stoi is not None and stoi != 0.0:
+                pairs.append(((stoi + 1) * 2.5, _rel('STOI')))
+            sisdr = _gv('SISDR', i)
+            if sisdr is not None and sisdr != 0.0:
+                pairs.append((5 / (1 + np.exp(-sisdr / 10)), _rel('SISDR')))
+            pesq_val = _gv('pesq', i)
+            if pesq_val is not None and pesq_val != 0.0:
+                mos_lqo = 0.999 + 4 / (1 + np.exp(-1.4945 * pesq_val + 4.6607))
+                pairs.append(((mos_lqo - 1) * (5 / 3.64), _rel('pesq')))
+            wer = _gv('wer', i)
+            if wer is not None and wer != 0.0:
+                pairs.append(((1 - wer) * 5, _rel('wer')))
+            wcorr = _gv('wcorr', i)
+            if wcorr is not None and wcorr != 0.0:
+                pairs.append((wcorr * 5, _rel('wcorr')))
+            tcf = _gv('tcf', i)
+            if tcf is not None and tcf != 0.0:
+                pairs.append((tcf * 5, _rel('tcf')))
+        # 2026-11-21 评审修复（P0-4）：全部指标缺失/失败时返回 None（结果表显示为缺项），
+        # 而不是 _weighted_mean([]) 的 0.0——后者把「计算失败」伪装成「音质极差」。
+        final_scores.append(_weighted_mean(pairs) if pairs else None)
+    return final_scores
+
+
 def get_performance_report() -> Dict:
     """获取性能报告"""
-    return parallel_compute.get_performance_report()
+    return mos_compute.get_performance_report()
 
 
 def reset_performance_tracking():
     """重置性能跟踪"""
-    parallel_compute.reset_performance()
+    mos_compute.reset_performance()

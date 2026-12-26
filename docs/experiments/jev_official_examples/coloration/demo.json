@@ -1,0 +1,22 @@
+{
+  "task": "score",
+  "question_id": "coloration",
+  "question": "Rate speech quality with respect to coloration from 1 to 5.",
+  "criteria": [
+    "Very poor (1)",
+    "Poor (2)",
+    "Fair (3)",
+    "Good (4)",
+    "Excellent (5)"
+  ],
+  "audio": [
+    "../../audios/tasks/2e24e465731963e98d81f4b2.wav"
+  ],
+  "score_values": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ]
+}

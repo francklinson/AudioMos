@@ -1,0 +1,33 @@
+Copyright (c) 2026 CyberAgent, Inc.
+
+This project is licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+---
+
+This project includes components derived from third-party works:
+
+1. Portions of code (Audiobox-Aesthetics) are adapted from:
+   - Project: "audiobox-aesthetics"
+   - Organization: Meta Platforms, Inc. (facebookresearch)
+   - Repository (GitHub): https://github.com/facebookresearch/audiobox-aesthetics
+   - Repository (Hugging Face): https://huggingface.co/facebook/audiobox-aesthetics
+   - License: CC-BY 4.0 (see `third_party/CC-BY_LICENSE.txt`)
+
+1. Portions of code (WavLM) are derived from the following MIT-licensed project:
+   - Project: "unilm"
+   - Organization: Microsoft Corporation (microsoft)
+   - Repository: https://github.com/microsoft/unilm
+   - License: MIT License (see `third_party/MIT_LICENSE_UNILM.txt`)
+
+1. Portions of code (Kolmogorov–Arnold Transformer) are derived from the following MIT-licensed project:
+   - Project: "Kolmogorov–Arnold Transformer (KAT)"
+   - Author: Xingyi Yang (Adamdad)
+   - Repository: https://github.com/Adamdad/kat
+   - License: MIT License (see `third_party/MIT_LICENSE_KAT.txt`)
+
+All newly developed code and integrations are © CyberAgent,Inc. 2026
+and released under the Apache License, Version 2.0.

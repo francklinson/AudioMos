@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, File, UploadFile, HTTPException, status,
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from app.api.auth import get_current_active_user, get_current_user_optional
+from app.api.auth import get_current_active_user, get_current_user_optional, require_admin, require_audio_token
 from app.core.security import User
 from app.core.config import settings
 from app.core.logging_config import logger
@@ -53,6 +53,7 @@ class ReferenceAudioResponse(BaseModel):
     sample_rate: Optional[int] = None
     channels: Optional[int] = None
     description: Optional[str] = None
+    audio_type: str = "speech"  # speech / music
     ground_truth_text: Optional[str] = None  # WeNet自动转录 / 预置文本
     created_at: str
     updated_at: str
@@ -68,6 +69,7 @@ class ReferenceAudioUpdateRequest(BaseModel):
     """更新参考音频请求"""
     description: Optional[str] = None
     ground_truth_text: Optional[str] = None  # WER评估用的参考文本
+    audio_type: Optional[str] = None  # speech / music
 
 
 def _load_metadata() -> dict:
@@ -134,6 +136,7 @@ def _to_response(audio_id: str, info: dict) -> ReferenceAudioResponse:
         sample_rate=info.get("sample_rate"),
         channels=info.get("channels"),
         description=info.get("description"),
+        audio_type=info.get("audio_type", "speech"),
         ground_truth_text=info.get("ground_truth_text"),
         created_at=info.get("created_at", ""),
         updated_at=info.get("updated_at", "")
@@ -168,13 +171,17 @@ async def list_reference_audios(
 
 @router.post("/upload", response_model=ReferenceAudioResponse)
 async def upload_reference_audio(
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(require_admin)],
     file: UploadFile = File(...),
-    description: Optional[str] = Form(None)
+    description: Optional[str] = Form(None),
+    audio_type: str = Form("speech")
 ) -> ReferenceAudioResponse:
     """
     上传参考音频文件
+    audio_type: speech=人声参考 / music=音乐参考（音乐参考不参与人声切分/匹配）
     """
+    if audio_type not in ("speech", "music"):
+        audio_type = "speech"
     ext = Path(file.filename).suffix.lower()
     if ext not in settings.audio.supported_formats:
         raise HTTPException(
@@ -216,6 +223,7 @@ async def upload_reference_audio(
             "sample_rate": audio_info.get("sample_rate"),
             "channels": audio_info.get("channels"),
             "description": description,
+            "audio_type": audio_type,
             "created_at": now,
             "updated_at": now
         }
@@ -223,8 +231,11 @@ async def upload_reference_audio(
         metadata["audios"][audio_id] = info
         _save_metadata(metadata)
 
-        # 自动转录（WeNet），填入 ground_truth_text
-        _auto_transcribe_reference(audio_id, str(file_path), metadata)
+        # 自动转录（WeNet），填入 ground_truth_text。
+        # 音乐参考跳过：唱歌/音乐 ASR 只会产出乱码文本（如「你步」），
+        # 一旦进入语音匹配管线会把人声素材误切出音乐片段。
+        if audio_type == "speech":
+            _auto_transcribe_reference(audio_id, str(file_path), metadata)
 
         # 增量更新指纹数据库
         _incremental_add_to_fingerprint(audio_id, str(file_path),
@@ -244,12 +255,16 @@ async def upload_reference_audio(
 
 @router.post("/upload-batch")
 async def upload_reference_audios_batch(
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    files: List[UploadFile] = File(...)
+    current_user: Annotated[User, Depends(require_admin)],
+    files: List[UploadFile] = File(...),
+    audio_type: str = Form("speech")
 ) -> dict:
     """
     批量上传参考音频文件
+    audio_type: speech=人声参考 / music=音乐参考
     """
+    if audio_type not in ("speech", "music"):
+        audio_type = "speech"
     results = {
         "success": [],
         "failed": [],
@@ -297,6 +312,7 @@ async def upload_reference_audios_batch(
                 "sample_rate": audio_info.get("sample_rate"),
                 "channels": audio_info.get("channels"),
                 "description": None,
+                "audio_type": audio_type,
                 "created_at": now,
                 "updated_at": now
             }
@@ -318,11 +334,12 @@ async def upload_reference_audios_batch(
 
     _save_metadata(metadata)
 
-    # 自动转录 + 增量更新指纹数据库
+    # 自动转录 + 增量更新指纹数据库（音乐参考跳过转录，理由同单上传）
     for item in results["success"]:
         audio_id = item["id"]
         file_path = str(Path(settings.paths.ref_dir) / metadata["audios"][audio_id]["filename"])
-        _auto_transcribe_reference(audio_id, file_path, metadata)
+        if audio_type == "speech":
+            _auto_transcribe_reference(audio_id, file_path, metadata)
 
     _incremental_batch_add_to_fingerprint(results["success"], metadata)
 
@@ -358,7 +375,7 @@ async def get_reference_audio(
 @router.get("/download/{audio_id}")
 async def download_reference_audio(
     audio_id: str,
-    current_user: Annotated[User, Depends(get_current_user_optional)]
+    current_user: Annotated[User, Depends(require_audio_token)]
 ) -> FileResponse:
     """下载参考音频文件"""
     metadata = _load_metadata()
@@ -385,7 +402,7 @@ async def download_reference_audio(
 async def update_reference_audio(
     audio_id: str,
     request: ReferenceAudioUpdateRequest,
-    current_user: Annotated[User, Depends(get_current_active_user)]
+    current_user: Annotated[User, Depends(require_admin)]
 ) -> ReferenceAudioResponse:
     """更新参考音频信息（描述、ground truth文本）"""
     metadata = _load_metadata()
@@ -404,6 +421,17 @@ async def update_reference_audio(
         info["ground_truth_text"] = request.ground_truth_text
         logger.info(f"更新参考音频 {audio_id} 的ground truth文本")
 
+    if request.audio_type is not None and request.audio_type in ("speech", "music"):
+        old_type = info.get("audio_type", "speech")
+        if old_type != request.audio_type:
+            info["audio_type"] = request.audio_type
+            # 改为 music：清掉此前 WeNet 对音乐自动转录的乱码文本
+            # （否则改类型后残留文本仍会被语音匹配管线读到）
+            if request.audio_type == "music" and info.get("ground_truth_text"):
+                info.pop("ground_truth_text", None)
+                logger.info(f"更新参考音频 {audio_id} 类型为 music，清除自动转录文本")
+            logger.info(f"更新参考音频 {audio_id} 类型: {old_type} -> {request.audio_type}")
+
     info["updated_at"] = now
     _save_metadata(metadata)
 
@@ -413,7 +441,7 @@ async def update_reference_audio(
 @router.delete("/delete/{audio_id}")
 async def delete_reference_audio(
     audio_id: str,
-    current_user: Annotated[User, Depends(get_current_active_user)]
+    current_user: Annotated[User, Depends(require_admin)]
 ) -> dict:
     """删除参考音频"""
     metadata = _load_metadata()
@@ -444,7 +472,7 @@ async def delete_reference_audio(
 
 @router.delete("/")
 async def delete_all_reference_audios(
-    current_user: Annotated[User, Depends(get_current_active_user)]
+    current_user: Annotated[User, Depends(require_admin)]
 ) -> dict:
     """删除所有参考音频"""
     metadata = _load_metadata()
@@ -469,6 +497,27 @@ async def delete_all_reference_audios(
         "message": f"已删除 {deleted_count} 个参考音频",
         "deleted_count": deleted_count
     }
+
+
+# 合成总参考音频（speech_src.wav）：4 段参考音频拼接而成，供用户试听/下载。
+# 直接放在 data/ref 目录但不注册进 .metadata.json，不参与指纹匹配与切分对齐
+# （7 处扫描点统一用 get_registered_ref_only，未注册文件不会被匹配到）。
+SYNTHESIZED_SRC_FILE = "speech_src.wav"
+
+
+@router.get("/synthesized-src/download")
+async def download_synthesized_source_audio(
+    current_user: Annotated[User, Depends(require_audio_token)]
+) -> FileResponse:
+    """下载合成总参考音频（当前4段参考音频拼接而成的一段总音频）"""
+    file_path = Path(settings.paths.ref_dir) / SYNTHESIZED_SRC_FILE
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="合成总参考音频不存在")
+    return FileResponse(
+        file_path,
+        filename=SYNTHESIZED_SRC_FILE,
+        media_type="audio/wav"
+    )
 
 
 @router.get("/check/status")
@@ -657,7 +706,7 @@ def _rebuild_fingerprint_database():
 
 @router.post("/fingerprint/build")
 async def build_fingerprint_database(
-    current_user: Annotated[User, Depends(get_current_active_user)]
+    current_user: Annotated[User, Depends(require_admin)]
 ) -> dict:
     """建立/重建参考音频指纹数据库"""
     import sys
@@ -734,7 +783,7 @@ async def get_fingerprint_database_status(
 
 @router.post("/fingerprint/match-test")
 async def test_content_matching(
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(require_admin)],
     test_audio_id: str = Form(...)
 ) -> dict:
     """测试内容匹配功能"""

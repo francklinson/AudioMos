@@ -19,11 +19,29 @@ class ServerConfig(BaseSettings):
 class AuthConfig(BaseSettings):
     """认证配置"""
     # 优先级: 环境变量 AUDIOMOS_SECRET_KEY > config.yaml > 默认值
-    secret_key: str = "your-secret-key-change-this-in-production"
+    # JWT 签名密钥：默认为占位符哨兵值，启动时检测到哨兵则强制要求通过
+    # 环境变量 AUDIOMOS_SECRET_KEY 注入真实密钥（见 load_config 末尾校验）。
+    secret_key: str = "__CHANGE_ME_IN_PRODUCTION__"
     access_token_expire_minutes: int = 1440  # 24小时，避免频繁重登录
+    # 音频令牌（scope=audio）有效期（秒）。该令牌经 ?token= 嵌入 URL 供
+    # wavesurfer 加载音频，会出现在访问日志/Referer 中，故保持受限且短时效；
+    # 但需覆盖单屏听音停留时间，默认 1800 秒（30 分钟）。前端另带到期前刷新兜底。
+    audio_token_ttl: int = 1800
     admin_username: str = "admin"
-    # 优先级: 环境变量 AUDIOMOS_ADMIN_PASSWORD > config.yaml > 默认值
-    admin_password: str = "tp123456"
+    # 降级本地管理员密码（仅在 CAS 关闭时生效）：默认置空，必须通过
+    # 环境变量 AUDIOMOS_ADMIN_PASSWORD 或 config.yaml 显式配置。
+    admin_password: str = ""
+
+    # CAS 代理登录：拿到用户名密码后代理 POST 到正式 CAS /login，
+    # 据 302/401 判定密码对错，成功后签发本系统自有 JWT。
+    # 详见 plans/cas-auth.md
+    cas_enabled: bool = True
+    cas_server_url: str = "https://tplogin.tp-link.com.cn"
+    # CAS 账号邮箱域名，前端输入邮箱前缀时后端据此补全为完整邮箱。
+    cas_domain: str = "tp-link.com.cn"
+    # 管理员邮箱白名单（逗号分隔），如 "a@tp-link.com.cn,b@tp-link.com.cn"。
+    # 所有 TP-LINK 员工可登录；仅此名单内邮箱具备管理权限。
+    admin_emails: str = ""
 
 
 class PathsConfig(BaseSettings):
@@ -33,6 +51,9 @@ class PathsConfig(BaseSettings):
     result_dir: str = "./data/results"
     temp_dir: str = "./data/temp"
     models_dir: str = "./models"
+    subjective_dir: str = "./data/subjective"
+    # 留言板 / 更新日志数据目录（用户提交的改进需求留言）
+    feedback_dir: str = "./data/feedback"
 
 
 class CUDAConfig(BaseSettings):
@@ -42,6 +63,13 @@ class CUDAConfig(BaseSettings):
     memory_fraction: Optional[float] = None  # GPU显存限制比例(可选,null表示不限制)
     warning_threshold_mb: int = 20000  # GPU显存警告阈值(MB)
     critical_threshold_mb: int = 23000  # GPU显存严重阈值(MB)
+    # 多卡自动使用策略：启用后保留全部GPU可见，每个评分任务自动选最闲卡执行
+    # 仅在检测到 device_count > 1 时自动生效；单卡环境保持原有单卡行为
+    # 设为 false 可强制禁用多卡策略
+    multi_gpu_enabled: bool = True
+    # 显存闲时释放策略：服务空闲超过 idle_timeout_seconds 时卸载全部GPU模型权重
+    idle_release_enabled: bool = True
+    idle_timeout_seconds: int = 600  # 空闲超时阈值(秒)，默认10分钟
 
 
 class LoggingConfig(BaseSettings):
@@ -57,38 +85,6 @@ class AudioConfig(BaseSettings):
     target_sample_rate: int = 16000
     supported_formats: List[str] = [".wav", ".mp3"]
     max_file_size: int = 100
-
-
-class ASRAlgorithmConfig(BaseSettings):
-    """单个ASR算法配置"""
-    model_config = {"protected_namespaces": ("settings_",)}
-    enabled: bool = True
-    model_dir: str = ""
-    preload: bool = False
-
-
-class ASRAPIKeysConfig(BaseSettings):
-    """ASR API Key配置"""
-    enabled: bool = True
-    keys: List[str] = []
-
-
-class ASRConfig(BaseSettings):
-    """ASR语音识别评测配置"""
-    default_algorithm: str = "paraformer-large"
-    max_vram_per_model_mb: int = 8000
-    lru_cache_size: int = 3
-    languages: List[str] = ["zh", "en", "zh_en"]
-    offline: bool = True
-    benchmark_workers: int = 1
-    transcribe_timeout: int = 1800
-    transcribe_max_retries: int = 2
-    batch_timeout: int = 3600
-    batch_max_retries: int = 1
-    per_utterance_limit: int = 20
-    api_keys: ASRAPIKeysConfig = ASRAPIKeysConfig()
-    algorithms: dict = {}
-    datasets: dict = {}
 
 
 class TaskQueueConfig(BaseSettings):
@@ -109,9 +105,14 @@ class Config(BaseSettings):
     cuda: CUDAConfig = CUDAConfig()
     logging: LoggingConfig = LoggingConfig()
     audio: AudioConfig = AudioConfig()
-    asr: ASRConfig = ASRConfig()
     task_queue: TaskQueueConfig = TaskQueueConfig()
     scoring: ScoringConfig = ScoringConfig()
+
+    @property
+    def admin_email_set(self) -> set:
+        """管理员邮箱白名单集合（去空白、小写）。空串返回空集合。"""
+        raw = self.auth.admin_emails or ""
+        return {e.strip().lower() for e in raw.split(",") if e.strip()}
 
 
 def load_config(config_path: str = None) -> Config:
@@ -175,24 +176,6 @@ def load_config(config_path: str = None) -> Config:
                 config.logging = LoggingConfig(**yaml_config["logging"])
             if "audio" in yaml_config:
                 config.audio = AudioConfig(**yaml_config["audio"])
-            if "asr" in yaml_config:
-                asr_data = yaml_config["asr"]
-                config.asr = ASRConfig(
-                    default_algorithm=asr_data.get("default_algorithm", "paraformer-large"),
-                    max_vram_per_model_mb=asr_data.get("max_vram_per_model_mb", 8000),
-                    lru_cache_size=asr_data.get("lru_cache_size", 3),
-                    languages=asr_data.get("languages", ["zh", "en"]),
-                    offline=asr_data.get("offline", True),
-                    benchmark_workers=asr_data.get("benchmark_workers", 1),
-                    transcribe_timeout=asr_data.get("transcribe_timeout", 1800),
-                    transcribe_max_retries=asr_data.get("transcribe_max_retries", 2),
-                    batch_timeout=asr_data.get("batch_timeout", 3600),
-                    batch_max_retries=asr_data.get("batch_max_retries", 1),
-                    per_utterance_limit=asr_data.get("per_utterance_limit", 20),
-                    api_keys=ASRAPIKeysConfig(**asr_data.get("api_keys", {})),
-                    algorithms=asr_data.get("algorithms", {}),
-                    datasets=asr_data.get("datasets", {}),
-                )
             if "task_queue" in yaml_config:
                 config.task_queue = TaskQueueConfig(**yaml_config["task_queue"])
             if "scoring" in yaml_config:
@@ -214,6 +197,8 @@ def load_config(config_path: str = None) -> Config:
     config.paths.result_dir = resolve_path(config.paths.result_dir)
     config.paths.temp_dir = resolve_path(config.paths.temp_dir)
     config.paths.models_dir = resolve_path(config.paths.models_dir)
+    config.paths.subjective_dir = resolve_path(config.paths.subjective_dir)
+    config.paths.feedback_dir = resolve_path(config.paths.feedback_dir)
     config.logging.file = resolve_path(config.logging.file)
     
     # 从环境变量覆盖配置
@@ -226,6 +211,14 @@ def load_config(config_path: str = None) -> Config:
         config.auth.secret_key = os.getenv("AUDIOMOS_SECRET_KEY")
     if os.getenv("AUDIOMOS_ADMIN_PASSWORD"):
         config.auth.admin_password = os.getenv("AUDIOMOS_ADMIN_PASSWORD")
+    if os.getenv("AUDIOMOS_CAS_ENABLED"):
+        config.auth.cas_enabled = os.getenv("AUDIOMOS_CAS_ENABLED").lower() == "true"
+    if os.getenv("AUDIOMOS_CAS_SERVER_URL"):
+        config.auth.cas_server_url = os.getenv("AUDIOMOS_CAS_SERVER_URL")
+    if os.getenv("AUDIOMOS_CAS_DOMAIN"):
+        config.auth.cas_domain = os.getenv("AUDIOMOS_CAS_DOMAIN")
+    if os.getenv("AUDIOMOS_ADMIN_EMAILS"):
+        config.auth.admin_emails = os.getenv("AUDIOMOS_ADMIN_EMAILS")
     if os.getenv("AUDIOMOS_REF_DIR"):
         config.paths.ref_dir = os.getenv("AUDIOMOS_REF_DIR")
     if os.getenv("AUDIOMOS_UPLOAD_DIR"):
@@ -236,10 +229,21 @@ def load_config(config_path: str = None) -> Config:
         config.cuda.enabled = os.getenv("AUDIOMOS_CUDA_ENABLED").lower() == "true"
     if os.getenv("AUDIOMOS_LOG_LEVEL"):
         config.logging.level = os.getenv("AUDIOMOS_LOG_LEVEL")
-    if os.getenv("AUDIOMOS_ASR_API_KEYS"):
-        keys_str = os.getenv("AUDIOMOS_ASR_API_KEYS")
-        config.asr.api_keys.keys = [k.strip() for k in keys_str.split(",") if k.strip()]
-    
+
+    # 启动安全校验：拒绝使用占位符哨兵密钥启动（防令牌伪造）。
+    # 生产环境必须通过 AUDIOMOS_SECRET_KEY 环境变量注入真实密钥。
+    if not config.auth.secret_key or config.auth.secret_key.startswith("__CHANGE_ME"):
+        raise RuntimeError(
+            "安全启动失败：JWT 签名密钥未配置。请通过环境变量 AUDIOMOS_SECRET_KEY "
+            "注入随机密钥（如 `openssl rand -hex 32`），切勿提交真实密钥到代码仓库。"
+        )
+    # CAS 关闭走本地降级登录时，必须有管理员密码；CAS 开启时本地密码不生效。
+    if not config.auth.cas_enabled and not config.auth.admin_password:
+        raise RuntimeError(
+            "安全启动失败：CAS 已关闭（降级本地登录），但管理员密码为空。"
+            "请通过 AUDIOMOS_ADMIN_PASSWORD 环境变量或 config.yaml 设置管理员密码。"
+        )
+
     return config
 
 

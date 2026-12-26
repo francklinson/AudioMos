@@ -4,13 +4,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AudioMOS - 音频质量评分系统</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://cdn.bootcdn.net/ajax/libs/twitter-bootstrap/5.3.3/css/bootstrap.min.css" rel="stylesheet">
-  <link href="https://cdn.bootcdn.net/ajax/libs/bootstrap-icons/1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
-  <link href="css/app.css" rel="stylesheet">
+  <link href="vendor/css/bootstrap.min.css" rel="stylesheet">
+  <link href="vendor/css/bootstrap-icons.min.css" rel="stylesheet">
+  <link href="css/app.css?v=20260825d" rel="stylesheet">
   <!-- WaveSurfer.js - 专业音频波形可视化库 -->
-  <script src="https://unpkg.com/wavesurfer.js@7/dist/wavesurfer.min.js"></script>
+  <script src="vendor/js/wavesurfer.min.js"></script>
 </head>
 <body>
 <!-- ===================== 加载状态 ===================== -->
@@ -53,7 +51,7 @@
       <div class="login-card-header">
         <i class="bi bi-lock-fill"></i>
         <h3>欢迎登录</h3>
-        <p class="text-muted">请输入您的账号信息</p>
+        <p class="text-muted" id="login-subtitle">请输入您的账号信息</p>
       </div>
       <form id="login-form" autocomplete="off" novalidate>
         <div class="mb-3">
@@ -74,7 +72,7 @@
         </button>
       </form>
       <div class="login-footer">
-        <small class="text-muted">首次登录请联系管理员获取账号</small>
+        <small class="text-muted" id="login-footer-text">首次登录请联系管理员获取账号</small>
       </div>
     </div>
   </div>
@@ -91,13 +89,19 @@
     </div>
     <div class="nav-right">
       <span class="user-greeting">欢迎, <span id="user-display"></span></span>
-      <button class="btn btn-outline-secondary btn-sm" id="ref-audio-btn">
-        <i class="bi bi-database-fill"></i> 参考音频
+      <button class="btn btn-outline-light btn-sm" id="changelog-btn" title="查看项目最新更新动态">
+        <i class="bi bi-stars"></i> 更新日志
       </button>
-      <button class="btn btn-outline-secondary btn-sm" id="api-doc-btn">
+      <button class="btn btn-outline-light btn-sm" id="feedback-btn" title="留言提出对项目的改进需求">
+        <i class="bi bi-chat-dots"></i> 留言板
+      </button>
+      <button class="btn btn-outline-light btn-sm" id="user-guide-btn" title="查看客观/主观听音测试使用指导">
+        <i class="bi bi-journal-text"></i> 使用手册
+      </button>
+      <button class="btn btn-outline-light btn-sm" id="api-doc-btn">
         <i class="bi bi-book"></i> API文档
       </button>
-      <button class="btn btn-outline-secondary btn-sm" id="logout-btn">
+      <button class="btn btn-outline-light btn-sm" id="logout-btn">
         <i class="bi bi-box-arrow-right"></i> 退出
       </button>
     </div>
@@ -116,17 +120,22 @@
     <ul class="app-tabs nav nav-tabs nav-fill" role="tablist">
       <li class="nav-item" role="presentation">
         <button class="nav-link active" id="tab-mos" data-bs-toggle="tab" data-bs-target="#pane-mos" type="button" role="tab">
-          <i class="bi bi-bar-chart-fill"></i> MOS评分
+          <i class="bi bi-bar-chart-fill"></i> 客观测评
         </button>
       </li>
       <li class="nav-item" role="presentation">
-        <button class="nav-link" id="tab-restoration" data-bs-toggle="tab" data-bs-target="#pane-restoration" type="button" role="tab">
-          <i class="bi bi-tools"></i> 音频修复
+        <button class="nav-link" id="tab-subjective" data-bs-toggle="tab" data-bs-target="#pane-subjective" type="button" role="tab">
+          <i class="bi bi-people-fill"></i> 主观测评
         </button>
       </li>
       <li class="nav-item" role="presentation">
-        <button class="nav-link" id="tab-asr" data-bs-toggle="tab" data-bs-target="#pane-asr" type="button" role="tab">
-          <i class="bi bi-mic-fill"></i> ASR评测
+        <button class="nav-link" id="tab-diagnosis" data-bs-toggle="tab" data-bs-target="#pane-diagnosis" type="button" role="tab">
+          <i class="bi bi-stethoscope"></i> AI 听诊
+        </button>
+      </li>
+      <li class="nav-item" role="presentation">
+        <button class="nav-link" id="tab-reference" data-bs-toggle="tab" data-bs-target="#pane-reference" type="button" role="tab">
+          <i class="bi bi-database-fill"></i> 参考音频
         </button>
       </li>
     </ul>
@@ -143,7 +152,7 @@
               <div class="upload-zone" id="mos-upload-zone">
                 <i class="bi bi-cloud-arrow-up-fill upload-icon"></i>
                 <p class="mb-1">点击或拖拽文件到此区域上传</p>
-                <small class="text-muted">支持 .wav / .mp3 格式，自动切分对齐并计算多种 MOS 评分指标</small>
+                <small class="text-muted">支持 .wav / .mp3 格式，自动切分对齐并计算多种 MOS 评分指标；勾选有参考指标时，上传音频中需包含参考音频库中的音频内容</small>
                 <input type="file" class="upload-input" id="mos-file-input" multiple accept=".wav,.mp3">
               </div>
             </div>
@@ -159,43 +168,132 @@
                 </button>
               </div>
               <div id="mos-metrics-config" class="d-none">
+                <div class="mb-2 d-flex align-items-center">
+                  <span class="me-2 text-nowrap"><i class="bi bi-music-note-beamed"></i> 音频类型：</span>
+                  <div class="form-check form-check-inline mb-0">
+                    <input class="form-check-input" type="radio" name="mos-audio-type" id="mos-audio-type-voice" value="voice" checked>
+                    <label class="form-check-label" for="mos-audio-type-voice">人声（语音）</label>
+                  </div>
+                  <div class="form-check form-check-inline mb-0">
+                    <input class="form-check-input" type="radio" name="mos-audio-type" id="mos-audio-type-music" value="music">
+                    <label class="form-check-label" for="mos-audio-type-music">音乐</label>
+                  </div>
+                </div>
                 <div class="mb-2">
                   <button class="btn btn-sm btn-outline-primary me-1" id="mos-select-all">全选</button>
                   <button class="btn btn-sm btn-outline-secondary me-1" id="mos-deselect-all">全不选</button>
                   <button class="btn btn-sm btn-outline-info" id="mos-reset-default">恢复默认</button>
                 </div>
-                <div class="row g-2">
-                  <div class="col-md-6">
-                    <div class="metric-group">
-                      <h6><i class="bi bi-bookmark-check"></i> 有参考指标 <i class="bi bi-info-circle text-info" title="需要提供参考音频的评分指标"></i></h6>
-                      <label class="metric-item"><input type="checkbox" class="mos-metric" value="pesq" checked> PESQ</label>
-                      <label class="metric-item"><input type="checkbox" class="mos-metric" value="stoi" checked> STOI</label>
-                      <label class="metric-item"><input type="checkbox" class="mos-metric" value="sisdr" checked> SISDR</label>
-                      <label class="metric-item"><input type="checkbox" class="mos-metric" value="wer" checked> WER</label>
-                      <label class="metric-item"><input type="checkbox" class="mos-metric" value="tcf" checked> TCF</label>
+                <div class="metric-accordion">
+                  <!-- 音乐质量指标（音频类型=音乐时显示） -->
+                  <div id="mos-music-group" class="d-none">
+                    <div class="alert alert-info py-2 mb-2" role="alert">
+                      <i class="bi bi-info-circle-fill"></i>
+                      <strong>音乐质量评分：</strong>全参考指标按同名文件配对（把参考音频与被测音频一起上传，文件名相同即可，如 <code>渡口.wav</code> 与 <code>渡口_被测.wav</code> 需改为相同文件名放入不同来源时请重命名一致）；也可命中平台参考音频库。无参考指标随时可用。
+                    </div>
+                    <div class="metric-card">
+                      <div class="metric-card-body">
+                        <div class="metric-subgroup">
+                          <small class="metric-subgroup-title text-muted">全参考（需同名参考）</small>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="visqol" checked> ViSQOL <i class="bi bi-info-circle text-info" title="Google 全参考音频质量指标，对频响/编码损伤最敏感"></i></label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="peaq" checked> PEAQb <i class="bi bi-info-circle text-info" title="感知音频评估基本版，输出 ODG(-4~0)；计算较慢，深损伤档可能无数值"></i></label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="mf0" checked> 旋律F0偏差 <i class="bi bi-info-circle text-info" title="SwiftF0 帧级基频偏差 p90（半音），衡量旋律存活度，仅对有声片段有效"></i></label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="band"> 多分频带分析 <i class="bi bi-info-circle text-info" title="低/中/高三频带分带SISDR，定位低频不足或高频发闷"></i></label>
+                        </div>
+                        <div class="metric-subgroup">
+                          <small class="metric-subgroup-title text-muted">无参考</small>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="ab_pq" checked> AudioBox-PQ <i class="bi bi-info-circle text-info" title="Meta audiobox-aesthetics 感知质量轴(1~10)，对压缩/轻削波敏感"></i></label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="ab_cu"> AudioBox-CU <i class="bi bi-info-circle text-info" title="Meta audiobox-aesthetics 内容有用性轴，与音质相关性弱，作参考列"></i></label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="songeval"> SongEval五维 <i class="bi bi-info-circle text-info" title="连贯性/音乐性/记忆度/清晰度/自然度五维无参考评分；GPL许可限内部使用"></i></label>
+                        </div>
+                        <div class="metric-subgroup">
+                          <small class="metric-subgroup-title text-muted">诊断（计算较慢）</small>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="peaq_adv"> PEAQ损伤明细 <i class="bi bi-info-circle text-info" title="输出6个PEAQ感知特征量(带宽压损/噪声掩蔽比/调制差/失真块/谐波误差/噪声响度)，可定位损伤类型；需同名参考，与PEAQb共耗时"></i></label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="note"> 音符级诊断 <i class="bi bi-info-circle text-info" title="GAME转谱+DualDTW对齐，输出音符命中率/音高偏差/节奏偏差；每文件约1-2分钟GPU；需同名参考"></i></label>
+                        </div>
+                      </div>
                     </div>
                   </div>
-                  <div class="col-md-6">
-                    <div class="metric-group">
-                      <h6><i class="bi bi-bookmark"></i> 无参考指标</h6>
-                      <label class="metric-item"><input type="checkbox" class="mos-metric" value="dnsmos" checked> DNSMOS</label>
-                      <label class="metric-item"><input type="checkbox" class="mos-metric" value="nisqa" checked> NISQA</label>
-                      <label class="metric-item"><input type="checkbox" class="mos-metric" value="scoreq" checked> Scoreq</label>
-                      <label class="metric-item"><input type="checkbox" class="mos-metric" value="utmos" checked> UTMOS</label>
+                  <!-- 人声 有参考指标 -->
+                  <div id="mos-voice-groups">
+                  <div class="metric-card">
+                    <button class="metric-card-header collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#mos-ref-group" aria-expanded="true">
+                      <span><i class="bi bi-bookmark-check"></i> 有参考指标 <i class="bi bi-info-circle text-info" title="系统会在上传音频中检索参考音频并切分对齐；未检索到时自动改用无参考指标"></i></span>
+                      <span class="metric-card-count badge bg-secondary" id="mos-ref-count">5</span>
+                      <i class="bi bi-chevron-down metric-card-chevron"></i>
+                    </button>
+                    <div id="mos-ref-group" class="collapse show" data-bs-parent=".metric-accordion">
+                      <div class="metric-card-body">
+                        <div class="alert alert-warning py-2 mb-2" role="alert">
+                          <i class="bi bi-exclamation-triangle-fill"></i>
+                          <strong>仅当上传音频中包含参考音频库中的内容时</strong>才建议勾选本组指标（系统将检索并按参考切分对齐）。
+                          测评任意音频质量（如噪声样本、环境录音）请只勾选无参考指标；未检索到参考时系统会自动改按无参考计算。
+                        </div>
+                        <label class="metric-item"><input type="checkbox" class="mos-metric" value="pesq" checked> PESQ</label>
+                        <label class="metric-item"><input type="checkbox" class="mos-metric" value="stoi" checked> STOI</label>
+                        <label class="metric-item"><input type="checkbox" class="mos-metric" value="sisdr" checked> SISDR</label>
+                        <label class="metric-item"><input type="checkbox" class="mos-metric" value="wer" checked> WER</label>
+                        <label class="metric-item"><input type="checkbox" class="mos-metric" value="tcf" checked> TCF</label>
+                      </div>
                     </div>
                   </div>
+                  <!-- 无参考指标 -->
+                  <div class="metric-card">
+                    <button class="metric-card-header collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#mos-noref-group" aria-expanded="true">
+                      <span><i class="bi bi-bookmark"></i> 无参考指标</span>
+                      <span class="metric-card-count badge bg-secondary" id="mos-noref-count">10</span>
+                      <i class="bi bi-chevron-down metric-card-chevron"></i>
+                    </button>
+                    <div id="mos-noref-group" class="collapse show" data-bs-parent=".metric-accordion">
+                      <div class="metric-card-body">
+                        <div class="metric-subgroup">
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="dnsmos" checked> DNSMOS</label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="nisqa" checked> NISQA</label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="scoreq" checked> Scoreq</label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="utmos" checked> UTMOS</label>
+                        </div>
+                        <div class="metric-subgroup">
+                          <small class="metric-subgroup-title text-muted">DNSMOS-C</small>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="dnsmosc_nisqa"> NISQA</label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="dnsmosc_bvcc"> BVCC</label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="dnsmosc_tencent"> Tencent</label>
+                        </div>
+                        <div class="metric-subgroup">
+                          <small class="metric-subgroup-title text-muted">DNSMOSPro</small>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="dnsmospro_nisqa"> NISQA</label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="dnsmospro_bvcc" checked> BVCC</label>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="dnsmospro_vcc2018"> VCC2018</label>
+                        </div>
+                        <div class="metric-subgroup">
+                          <small class="metric-subgroup-title text-muted">SNR 成分分析</small>
+                          <label class="metric-item"><input type="checkbox" class="mos-metric" value="snr_metrics"> SNR成分分析 <i class="bi bi-info-circle text-info" title="复用8391推理服务的成分分析：噪底SNR(VAD+能量统计，dB物理量)、人声残留SNR(分离残差法)、残差归因(音频分类)。需8391服务运行；不参与综合得分"></i></label>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  </div><!-- /#mos-voice-groups -->
                 </div>
               </div>
               <div id="mos-metrics-summary" class="mt-2">
-                <span class="badge bg-primary me-1" data-metric="pesq" style="background:var(--primary)!important">PESQ</span>
-                <span class="badge bg-primary me-1" data-metric="stoi" style="background:var(--primary)!important">STOI</span>
-                <span class="badge bg-primary me-1" data-metric="sisdr" style="background:var(--primary)!important">SISDR</span>
-                <span class="badge bg-primary me-1" data-metric="wer" style="background:var(--info)!important">WER</span>
-                <span class="badge bg-primary me-1" data-metric="tcf" style="background:var(--info)!important">TCF</span>
-                <span class="badge bg-primary me-1" data-metric="dnsmos" style="background:var(--secondary)!important">DNSMOS</span>
-                <span class="badge bg-primary me-1" data-metric="nisqa" style="background:var(--secondary)!important">NISQA</span>
-                <span class="badge bg-primary me-1" data-metric="scoreq" style="background:var(--secondary)!important">Scoreq</span>
-                <span class="badge bg-primary me-1" data-metric="utmos" style="background:var(--secondary)!important">UTMOS</span>
+                <span id="mos-ref-hint" class="badge bg-warning-subtle text-warning-emphasis border border-warning me-1 d-none" title="有参考指标需要上传音频中包含参考音频库中的音频内容；未检索到参考时系统会自动改按无参考计算">
+                  <i class="bi bi-exclamation-triangle-fill"></i> 含有参考指标：需上传音频中包含参考音频内容
+                </span>
+                <span class="badge bg-secondary me-1" data-metric="pesq">PESQ</span>
+                <span class="badge bg-secondary me-1" data-metric="stoi">STOI</span>
+                <span class="badge bg-secondary me-1" data-metric="sisdr">SISDR</span>
+                <span class="badge bg-secondary me-1" data-metric="wer">WER</span>
+                <span class="badge bg-secondary me-1" data-metric="tcf">TCF</span>
+                <span class="badge bg-secondary me-1" data-metric="dnsmos">DNSMOS</span>
+                <span class="badge bg-secondary me-1" data-metric="nisqa">NISQA</span>
+                <span class="badge bg-secondary me-1" data-metric="scoreq">Scoreq</span>
+                <span class="badge bg-secondary me-1" data-metric="utmos">UTMOS</span>
+                <span class="badge bg-secondary me-1" data-metric="dnsmosc_nisqa">DNSMOS-C/NISQA</span>
+                <span class="badge bg-secondary me-1" data-metric="dnsmosc_bvcc">DNSMOS-C/BVCC</span>
+                <span class="badge bg-secondary me-1" data-metric="dnsmosc_tencent">DNSMOS-C/Tencent</span>
+                <span class="badge bg-secondary me-1" data-metric="dnsmospro_nisqa">DNSMOSPro/NISQA</span>
+                <span class="badge bg-secondary me-1" data-metric="dnsmospro_bvcc">DNSMOSPro/BVCC</span>
+                <span class="badge bg-secondary me-1" data-metric="dnsmospro_vcc2018">DNSMOSPro/VCC2018</span>
+                <span class="badge bg-secondary me-1" data-metric="snr_metrics">SNR成分分析</span>
               </div>
             </div>
           </div>
@@ -224,301 +322,254 @@
         </div>
       </div>
 
-      <!-- ==================== 音频修复 Tab ==================== -->
-      <div class="tab-pane fade" id="pane-restoration" role="tabpanel">
+      <!-- ==================== 参考音频 Tab ==================== -->
+      <div class="tab-pane fade" id="pane-reference" role="tabpanel">
         <div class="container-fluid py-3">
-          <div class="d-flex justify-content-between align-items-center mb-3">
-            <h4 class="mb-0"><i class="bi bi-tools"></i> 音频修复</h4>
-            <small class="text-muted">去混响、超分辨率、语音降噪</small>
+          <!-- 状态概览 -->
+          <div class="row g-2 mb-3" id="ref-status-cards">
+            <div class="col-4"><div class="stat-card"><div class="stat-value" id="ref-stat-count">0</div><div class="stat-label">参考音频</div></div></div>
+            <div class="col-4" style="display:none"><div class="stat-card"><div class="stat-value" id="ref-stat-fingerprint"><span class="text-secondary">未建立</span></div><div class="stat-label">指纹数据库</div></div></div>
+            <div class="col-4"><div class="stat-card"><div class="stat-value" id="ref-stat-size">0 B</div><div class="stat-label">总占用</div></div></div>
           </div>
-          <div id="restoration-error" class="alert alert-danger d-none"></div>
-          <div id="restoration-success" class="alert alert-success d-none"></div>
 
-          <ul class="nav nav-pills mb-3" id="restoration-tabs" role="tablist">
-            <li class="nav-item"><button class="nav-link active" id="restoration-tab-upload" data-bs-toggle="pill" data-bs-target="#restoration-pane-upload">新建修复</button></li>
-            <li class="nav-item"><button class="nav-link" id="restoration-tab-tasks" data-bs-toggle="pill" data-bs-target="#restoration-pane-tasks">任务列表 <span class="badge bg-secondary" id="restoration-task-count">0</span></button></li>
-          </ul>
-
-          <div class="tab-content">
-            <div class="tab-pane fade show active" id="restoration-pane-upload">
-              <div class="alert alert-info">
-                <i class="bi bi-info-circle-fill"></i> 上传带噪音频，选择修复算法，即可试听对比处理前后的效果
+          <!-- 合成总参考音频下载 -->
+          <div class="card mb-3">
+            <div class="card-body d-flex justify-content-between align-items-center flex-wrap gap-2">
+              <div>
+                <h5 class="card-title mb-1"><i class="bi bi-music-note-list"></i> 合成总参考音频</h5>
+                <small class="text-muted">当前 4 段参考音频（ref_001 ~ ref_004）按顺序拼接而成的一段总音频，可试听或下载</small>
               </div>
-              <div class="card mb-3">
-                <div class="card-body">
-                  <h5 class="card-title"><i class="bi bi-grid-3x3-gap-fill"></i> 选择算法</h5>
-                  <div class="row g-2" id="restoration-algorithms"></div>
-                </div>
+              <div class="task-actions">
+                <button class="btn btn-sm btn-outline-primary" id="symsrc-play-btn"><i class="bi bi-play-circle"></i> 试听</button>
+                <button class="btn btn-sm btn-outline-success" id="symsrc-download-btn"><i class="bi bi-download"></i> 下载</button>
               </div>
-              <div class="card mb-3">
-                <div class="card-body">
-                  <h5 class="card-title"><i class="bi bi-file-earmark-music"></i> 上传音频</h5>
-                  <div class="upload-zone" id="restoration-upload-zone">
-                    <i class="bi bi-cloud-arrow-up-fill upload-icon"></i>
-                    <p class="mb-1">点击选择音频文件</p>
-                    <small class="text-muted">支持 .wav / .mp3 / .flac 格式</small>
-                    <input type="file" class="upload-input" id="restoration-file-input" accept=".wav,.mp3,.flac">
-                  </div>
-                  <div id="restoration-file-info" class="mt-2 d-none">
-                    <span class="badge bg-info" id="restoration-file-name"></span>
-                    <span class="badge bg-secondary" id="restoration-file-size"></span>
-                  </div>
-                </div>
-              </div>
-              <button class="btn btn-submit" id="restoration-submit-btn" disabled>
-                <i class="bi bi-play-fill"></i> <span>开始修复</span>
-              </button>
             </div>
+          </div>
 
-            <div class="tab-pane fade" id="restoration-pane-tasks">
-              <div id="restoration-task-list"></div>
+          <!-- 上传 -->
+          <div class="card mb-3 admin-only">
+            <div class="card-body">
+              <h5 class="card-title"><i class="bi bi-upload"></i> 上传参考音频</h5>
+              <div class="upload-zone" id="ref-upload-zone">
+                <i class="bi bi-cloud-arrow-up-fill upload-icon"></i>
+                <p class="mb-1">点击选择参考音频文件</p>
+                <small class="text-muted">支持 .wav / .mp3 格式，可多选</small>
+                <input type="file" class="upload-input" id="ref-file-input" multiple accept=".wav,.mp3">
+              </div>
+              <div class="mt-2 d-flex align-items-center gap-2">
+                <label class="form-label mb-0 text-nowrap" for="ref-upload-type"><small>参考类型：</small></label>
+                <select class="form-select form-select-sm" id="ref-upload-type" style="width:auto">
+                  <option value="speech" selected>人声（参与语音切分/匹配/WER）</option>
+                  <option value="music">音乐（仅音乐质量评分，不参与人声管线）</option>
+                </select>
+              </div>
+              <div id="ref-upload-info" class="mt-2 d-none">
+                <span class="badge bg-info" id="ref-upload-count"></span>
+                <button class="btn btn-sm btn-primary ms-2" id="ref-upload-btn">
+                  <i class="bi bi-cloud-upload"></i> 开始上传
+                </button>
+                <div class="spinner-border spinner-border-sm d-none ms-2" id="ref-upload-spinner"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 参考音频列表 -->
+          <div class="card mb-3">
+            <div class="card-body">
+              <h5 class="card-title"><i class="bi bi-list-ul"></i> 参考音频列表</h5>
+              <div id="ref-audio-list">
+                <div class="text-center text-muted py-4"><i class="bi bi-inbox"></i> 暂无参考音频</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 指纹数据库管理 -->
+          <div class="card" style="display:none">
+            <div class="card-body">
+              <h5 class="card-title"><i class="bi bi-fingerprint"></i> 指纹数据库管理</h5>
+              <div id="ref-fingerprint-status">
+                <div class="text-center text-muted py-3">加载中...</div>
+              </div>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- ==================== ASR评测 Tab ==================== -->
-      <div class="tab-pane fade" id="pane-asr" role="tabpanel">
+      <!-- ==================== 主观评测 Tab ==================== -->
+      <div class="tab-pane fade" id="pane-subjective" role="tabpanel">
         <div class="container-fluid py-3">
-          <div class="d-flex justify-content-between align-items-center mb-3">
-            <h4 class="mb-0"><i class="bi bi-mic-fill"></i> ASR语音识别评测</h4>
-            <small class="text-muted">前沿中文ASR算法对比评测</small>
+          <!-- 子导航：实验管理 / 听音打分入口 / 结果分析 -->
+          <div class="btn-group mb-3" role="group" id="subj-subnav">
+            <button class="btn btn-outline-primary active" id="subj-view-mgmt" data-subj-view="mgmt"><i class="bi bi-clipboard-data"></i> 实验管理</button>
+            <button class="btn btn-outline-primary" id="subj-view-listen" data-subj-view="listen"><i class="bi bi-headphones"></i> 听音打分</button>
           </div>
 
-          <!-- ASR 子Tab -->
-          <ul class="nav nav-pills mb-3" id="asr-tabs" role="tablist">
-            <li class="nav-item"><button class="nav-link active" id="asr-tab-recognize" data-bs-toggle="pill" data-bs-target="#asr-pane-recognize">语音识别</button></li>
-            <li class="nav-item"><button class="nav-link" id="asr-tab-streaming" data-bs-toggle="pill" data-bs-target="#asr-pane-streaming">实时转录</button></li>
-            <li class="nav-item"><button class="nav-link" id="asr-tab-benchmark" data-bs-toggle="pill" data-bs-target="#asr-pane-benchmark">Benchmark</button></li>
-          </ul>
+          <!-- 实验管理视图 -->
+          <div id="subj-mgmt-view">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+              <h5 class="mb-0"><i class="bi bi-clipboard-data"></i> 主观评测实验</h5>
+              <button class="btn btn-primary btn-sm" id="subj-new-exp-btn"><i class="bi bi-plus-lg"></i> 新建实验</button>
+            </div>
+            <div id="subj-exp-list">
+              <div class="text-center text-muted py-4"><i class="bi bi-inbox"></i> 暂无实验</div>
+            </div>
+          </div>
 
-          <div class="tab-content">
+          <!-- 听音打分视图 -->
+          <div id="subj-listen-view" class="d-none">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+              <h5 class="mb-0"><i class="bi bi-headphones"></i> 可参与的听音实验</h5>
+              <button class="btn btn-outline-primary btn-sm" id="subj-listen-refresh"><i class="bi bi-arrow-clockwise"></i> 刷新</button>
+            </div>
+            <div class="text-muted small mb-3"><i class="bi bi-info-circle"></i> 点击下方实验即可开始听音打分。系统按您的登录账号标识听音人，刷新或中途退出后会从上次位置继续。</div>
+            <div id="subj-listen-list"></div>
+            <div id="subj-listen-board"><!-- 打分界面动态渲染 --></div>
+          </div>
+        </div>
+      </div>
 
-            <!-- 语音识别子Tab -->
-            <div class="tab-pane fade show active" id="asr-pane-recognize">
-              <div class="card mb-3">
-                <div class="card-body">
-                  <h5 class="card-title"><i class="bi bi-cpu"></i> 选择算法</h5>
-                  <select class="form-select" id="asr-algorithm-select">
-                    <option value="">加载中...</option>
-                  </select>
-                  <div id="asr-algorithm-info" class="mt-2 text-muted small"></div>
-                </div>
-              </div>
+      <!-- ==================== AI 听诊 Tab ==================== -->
+      <div class="tab-pane fade" id="pane-diagnosis" role="tabpanel">
+        <div class="container-fluid py-3">
+          <!-- 免责声明 -->
+          <div class="alert alert-warning py-2 mb-3" id="diag-disclaimer">
+            <i class="bi bi-info-circle"></i> AI 听诊基于开源音频大模型的自由听审 + 信号指标核实，
+            <strong>仅供辅助定位问题，不作为评分依据，不参与综合得分</strong>。
+          </div>
 
-              <div class="card mb-3">
-                <div class="card-body">
-                  <h5 class="card-title"><i class="bi bi-upload"></i> 上传音频</h5>
-                  <div class="upload-zone" id="asr-upload-zone">
-                    <i class="bi bi-cloud-arrow-up-fill upload-icon"></i>
-                    <p class="mb-1">点击或拖拽音频文件到此区域</p>
-                    <small class="text-muted">支持 .wav / .mp3 格式</small>
-                    <input type="file" class="upload-input" id="asr-file-input" accept=".wav,.mp3">
+          <!-- 引擎说明（可折叠） -->
+          <div class="card mb-3">
+            <div class="card-header d-flex align-items-center gap-2" style="cursor:pointer"
+                 data-bs-toggle="collapse" data-bs-target="#diag-engine-help" aria-expanded="true">
+              <i class="bi bi-question-circle text-primary"></i>
+              <strong>三种听检引擎怎么选？</strong>
+              <span class="text-muted small ms-auto">点击展开/收起说明</span>
+            </div>
+            <div class="collapse show" id="diag-engine-help">
+              <div class="card-body small">
+                <div class="row g-3">
+                  <div class="col-md-6">
+                    <div class="border rounded p-2 h-100">
+                      <strong><i class="bi bi-mic text-primary"></i> 深度听审（Ming3）</strong>
+                      <p class="mb-1 mt-2"><b>它做什么：</b>AI 像质检员一样完整听完音频，用自然语言逐条描述听到的质量问题（如"2:05~2:12 出现粉噪底"），并给出大致时间位置。描述会经过信号指标核实，压掉模型的虚警。</p>
+                      <p class="mb-1"><b>擅长：</b>确认缺陷是否存在、获得可读的证据描述、重度问题检出（重度噪声、削波）。</p>
+                      <p class="mb-1"><b>不擅长：</b>轻度噪声和轻度丢音容易漏检；耗时较长。</p>
+                      <p class="mb-0"><b>典型用法：</b>"这段音频到底有什么问题？问题出在什么时候？"</p>
+                    </div>
                   </div>
-                  <div id="asr-file-info" class="mt-2 d-none">
-                    <span class="badge bg-info" id="asr-file-name"></span>
-                    <span class="badge bg-secondary" id="asr-file-size"></span>
+                  <div class="col-md-6">
+                    <div class="border rounded p-2 h-100">
+                      <strong><i class="bi bi-speedometer2 text-info"></i> 快速探针（Jev）</strong>
+                      <p class="mb-1 mt-2"><b>它做什么：</b>AI 对固定的问题清单逐项作答——"有无背景噪声？""有无断续？""有无削波？"，每项给出 0~100% 的把握值并按校准阈值标注是否疑似。附带音频元信息：语言、场景、是否含音乐、是否疑似合成语音。</p>
+                      <p class="mb-1"><b>擅长：</b>轻度噪声（比深度听审灵敏）、丢音检测（深度听审的最弱项）、速度快；元信息判断是其独有能力。</p>
+                      <p class="mb-1"><b>不擅长：</b>不给出缺陷描述或时间位置；削波仅重度可辨；"闷音"完全检测不出（深度听审也检测不出）。</p>
+                      <p class="mb-0"><b>典型用法：</b>"这段音频有没有轻度噪声/丢音？""这是什么语言/场景？"</p>
+                    </div>
+                  </div>
+                  <div class="col-md-6">
+                    <div class="border rounded p-2 h-100">
+                      <strong><i class="bi bi-star-half text-warning"></i> 整体评分（SAM-Judge）</strong>
+                      <p class="mb-1 mt-2"><b>它做什么：</b>AI 无参考评分模型对整段音频打 4 个维度的 1~5 分：总体质量、内容保留度、干净度、忠实度。长音频分段打分后取均值，并给出各维度的最低/最高段。</p>
+                      <p class="mb-1"><b>擅长：</b>给出一眼可读的整体印象分；对同批同类音频（如同型号设备的不同录音）做横向排序对比。</p>
+                      <p class="mb-1"><b>不擅长：</b><b>绝对分值与主观 MOS 对不上</b>（实测相关性弱：合成音频虚高、真实录音低估）；不指出缺陷类型或位置；首次使用需加载 6GB 模型约 15~30 秒。</p>
+                      <p class="mb-0"><b>典型用法：</b>"这批同类录音里哪条整体更好？"——只比相对高低，不看绝对数值。</p>
+                    </div>
                   </div>
                 </div>
-              </div>
-
-              <div class="card mb-3">
-                <div class="card-body">
-                  <h5 class="card-title"><i class="bi bi-input-cursor-text"></i> 参考文本（可选，用于计算CER）</h5>
-                  <textarea class="form-control" id="asr-reference-text" rows="2" placeholder="输入参考文本，留空则仅做识别"></textarea>
-                </div>
-              </div>
-
-              <button class="btn btn-submit mb-3" id="asr-submit-btn" disabled>
-                <i class="bi bi-play-fill"></i> <span>开始识别</span>
-              </button>
-
-              <!-- 识别结果 -->
-              <div id="asr-result-section" class="d-none">
-                <div class="card">
-                  <div class="card-body">
-                    <h5 class="card-title"><i class="bi bi-chat-square-text"></i> 识别结果</h5>
-                    <div id="asr-result-content"></div>
-                  </div>
-                </div>
+                <hr class="my-3">
+                <p class="mb-1"><i class="bi bi-lightbulb text-warning"></i> <b>推荐工作流：</b></p>
+                <ol class="mb-2">
+                  <li>先用<b>快速探针</b>初筛（快，约 4~6 秒），看有无"疑似存在"项；</li>
+                  <li>对疑似项，再用<b>深度听审</b>跑同一音频，获得缺陷的具体描述和位置；</li>
+                  <li>各引擎的结果会依次列在下方，可对照解读；</li>
+                  <li>听审与探针都测不出"闷音"（高频缺失）——这类问题请查看评分页的<b>高频能量比</b>指标。</li>
+                  <li>整体评分（SAM）的分数不要与前两个引擎的结果直接对照——它只回答"哪条更好"，不回答"有什么问题"。</li>
+                </ol>
+                <p class="mb-0 text-muted">
+                  <i class="bi bi-shield-exclamation"></i> 提示：探针的"把握值"只用于判断问题是否存在（超过校准阈值即"疑似存在"），
+                  <b>不代表严重程度</b>，不要用它比较两条音频的好坏。所有 AI 听诊结果均仅供人工复核参考。
+                </p>
               </div>
             </div>
+          </div>
 
-            <!-- 实时转录子Tab -->
-            <div class="tab-pane fade" id="asr-pane-streaming">
-              <div class="card mb-3">
-                <div class="card-body">
-                  <h5 class="card-title"><i class="bi bi-broadcast"></i> 实时流式转录</h5>
-                  <p class="text-muted small">使用麦克风采集音频，实时转录为文字。请先选择转录算法。</p>
+          <!-- 上传即分析 -->
+          <div class="card mb-3">
+            <div class="card-body">
+              <h5 class="card-title"><i class="bi bi-cloud-arrow-up"></i> 直接分析音频</h5>
+              <small class="text-muted">上传单个音频文件立即听诊（无需建任务），支持 .wav / .mp3，最大 50MB</small>
 
-                  <!-- 流式转录算法选择 -->
-                  <div class="mb-3">
-                    <label class="form-label fw-bold"><i class="bi bi-cpu"></i> 转录算法</label>
-                    <select class="form-select" id="streaming-algorithm-select">
-                      <option value="">加载中...</option>
-                    </select>
-                    <div id="streaming-algorithm-info" class="mt-1 text-muted small"></div>
-                  </div>
-
-                  <div class="d-flex gap-2 mb-3">
-                    <button class="btn btn-primary" id="streaming-start-btn">
-                      <i class="bi bi-mic-fill"></i> 开始录音
-                    </button>
-                    <button class="btn btn-danger" id="streaming-stop-btn" disabled>
-                      <i class="bi bi-stop-fill"></i> 停止录音
-                    </button>
-                  </div>
-
-                  <div id="streaming-status" class="mb-3 d-none">
-                    <span class="badge bg-danger pulse" id="streaming-indicator">
-                      <i class="bi bi-record-fill"></i> 录音中
-                    </span>
-                    <span class="text-muted small ms-2" id="streaming-time">00:00</span>
-                  </div>
-
-                  <!-- 实时转录结果显示 -->
-                  <div class="card bg-light">
-                    <div class="card-body">
-                      <h6 class="card-title"><i class="bi bi-chat-square-text"></i> 转写结果</h6>
-                      <div id="streaming-text" class="streaming-text" style="min-height: 120px; font-size: 1.1rem; line-height: 1.8; white-space: pre-wrap; word-break: break-all;">
-                        <span class="text-muted">等待开始录音...</span>
+              <!-- 引擎选择（docs/jev_audit_integration_design.md §4.3）-->
+              <div class="mt-2">
+                <div class="row g-2" id="diag-engine-cards">
+                  <div class="col-md-4">
+                    <label class="d-block border rounded p-2 h-100" style="cursor:pointer"
+                           id="diag-engine-ming3-card">
+                      <div class="d-flex align-items-center gap-2">
+                        <input type="radio" name="diag-engine" value="ming3" checked class="form-check-input mt-0">
+                        <strong><i class="bi bi-mic text-primary"></i> 深度听审（Ming3）</strong>
                       </div>
-                    </div>
+                      <div class="small text-muted mt-1">
+                        自由描述缺陷 + 大致时间定位，配合信号指标核实。
+                        <b>适合：确诊缺陷、获得描述性证据</b>
+                        <span class="d-block small text-secondary">约 5~15 秒</span>
+                      </div>
+                    </label>
                   </div>
-
-                  <div id="streaming-error" class="mt-2 d-none">
-                    <div class="alert alert-danger small" id="streaming-error-msg"></div>
+                  <div class="col-md-4">
+                    <label class="d-block border rounded p-2 h-100" style="cursor:pointer"
+                           id="diag-engine-jev-card">
+                      <div class="d-flex align-items-center gap-2">
+                        <input type="radio" name="diag-engine" value="jev" class="form-check-input mt-0">
+                        <strong><i class="bi bi-speedometer2 text-info"></i> 快速探针（Jev）</strong>
+                      </div>
+                      <div class="small text-muted mt-1">
+                        对固定问题逐项作答（噪声/断续/削波），附带语言·场景·是否含音乐等元信息。
+                        <b>适合：轻度噪声/丢音初筛、批量筛查</b>
+                        <span class="d-block small text-secondary">约 4~6 秒</span>
+                      </div>
+                    </label>
                   </div>
-
-                  <!-- 调试日志 -->
-                  <div class="mt-2">
-                    <small class="text-muted" style="cursor:pointer" onclick="document.getElementById('streaming-log').classList.toggle('d-none')">
-                      <i class="bi bi-terminal"></i> 调试日志 · 点击展开/收起
-                    </small>
-                    <div id="streaming-log" class="d-none mt-1 streaming-log-panel"></div>
+                  <div class="col-md-4">
+                    <label class="d-block border rounded p-2 h-100" style="cursor:pointer"
+                           id="diag-engine-sam-card">
+                      <div class="d-flex align-items-center gap-2">
+                        <input type="radio" name="diag-engine" value="sam" class="form-check-input mt-0">
+                        <strong><i class="bi bi-star-half text-warning"></i> 整体评分（SAM）</strong>
+                      </div>
+                      <div class="small text-muted mt-1">
+                        4 维 1~5 分整体评分（总体/保留/干净/忠实），分段打分取均值。
+                        <b>适合：同类音频横向对比（勿对标主观分）</b>
+                        <span class="d-block small text-secondary">首次约 15~30 秒（加载模型），之后约 5 秒</span>
+                      </div>
+                    </label>
                   </div>
                 </div>
+                <div class="small text-muted mt-1">
+                  💡 不确定选哪个？先用「快速探针」初筛，异常项再用「深度听审」确诊。详见上方引擎说明。
+                </div>
               </div>
+
+              <div class="upload-zone mt-2" id="diag-upload-zone" style="padding:1.2rem">
+                <i class="bi bi-file-earmark-music upload-icon"></i>
+                <p class="mb-1">点击选择音频文件</p>
+                <input type="file" class="upload-input" id="diag-file-input" accept=".wav,.mp3,audio/*">
+              </div>
+              <div id="diag-upload-info" class="mt-2 d-none d-flex align-items-center gap-2">
+                <span id="diag-upload-name" class="badge bg-info"></span>
+                <button class="btn btn-sm btn-primary" id="diag-analyze-btn">
+                  <i class="bi bi-search-heart"></i> 立即听诊
+                </button>
+                <div class="spinner-border spinner-border-sm d-none" id="diag-analyze-spinner"></div>
+                <span class="small text-muted" id="diag-analyze-note">听诊约需 5~15 秒</span>
+              </div>
+              <div id="diag-upload-result" class="mt-3"></div>
             </div>
-
-            <!-- Benchmark子Tab -->
-            <div class="tab-pane fade" id="asr-pane-benchmark">
-
-              <!-- Benchmark内部子导航 -->
-              <ul class="nav nav-pills mb-3" id="asr-bench-tabs" role="tablist">
-                <li class="nav-item"><button class="nav-link active" id="asr-bench-tab-lb" data-bs-toggle="pill" data-bs-target="#asr-bench-pane-lb">测评榜单</button></li>
-                <li class="nav-item"><button class="nav-link" id="asr-bench-tab-run" data-bs-toggle="pill" data-bs-target="#asr-bench-pane-run">运行测评</button></li>
-              </ul>
-
-              <div class="tab-content">
-
-                <!-- 测评榜单视图 -->
-                <div class="tab-pane fade show active" id="asr-bench-pane-lb">
-                  <div class="card mb-3">
-                    <div class="card-body">
-                      <div class="d-flex justify-content-between align-items-center mb-3">
-                        <h5 class="card-title mb-0"><i class="bi bi-trophy"></i> ASR测评榜单</h5>
-                        <div class="d-flex gap-2">
-                          <select class="form-select form-select-sm" id="asr-lb-dataset" style="width: auto;">
-                            <option value="">加载中...</option>
-                          </select>
-                          <button class="btn btn-sm btn-outline-secondary" id="asr-lb-refresh-btn" title="刷新榜单"><i class="bi bi-arrow-repeat"></i></button>
-                        </div>
-                      </div>
-                      <div class="table-responsive">
-                        <table class="table table-striped table-hover result-table">
-                          <thead>
-                            <tr>
-                              <th style="width: 50px;">排名</th>
-                              <th>算法</th>
-                              <th style="width: 85px;">参数量</th>
-                              <th style="width: 110px;">公开基准 CER</th>
-                              <th style="width: 110px;">本地最佳 CER</th>
-                              <th style="width: 85px;">WER</th>
-                              <th style="width: 75px;">RTF</th>
-                              <th style="width: 80px;">评测句数</th>
-                              <th>来源</th>
-                            </tr>
-                          </thead>
-                          <tbody id="asr-leaderboard-tbody">
-                            <tr><td colspan="9" class="text-center text-muted py-4">加载中...</td></tr>
-                          </tbody>
-                        </table>
-                      </div>
-                      <div id="asr-lb-updated" class="text-muted small"></div>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- 运行测评视图 -->
-                <div class="tab-pane fade" id="asr-bench-pane-run">
-              <div class="card mb-3">
-                <div class="card-body">
-                  <h5 class="card-title"><i class="bi bi-cpu"></i> 选择算法（多选）</h5>
-                  <div id="asr-benchmark-algorithms" class="row g-2"></div>
-                </div>
-              </div>
-
-              <div class="card mb-3">
-                <div class="card-body">
-                  <h5 class="card-title"><i class="bi bi-database"></i> 选择数据集</h5>
-                  <select class="form-select" id="asr-dataset-select">
-                    <option value="">加载数据集列表...</option>
-                  </select>
-                  <div class="row g-2 mt-2">
-                    <div class="col-md-6">
-                      <label class="form-label">最大样本数</label>
-                      <input type="number" class="form-control" id="asr-max-samples" value="100" min="1" max="10000">
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <button class="btn btn-submit mb-3" id="asr-benchmark-btn" disabled>
-                <i class="bi bi-speedometer2"></i> <span>开始评测</span>
-              </button>
-
-              <!-- Benchmark进度 -->
-              <div id="asr-benchmark-progress" class="d-none mb-3">
-                <div class="card">
-                  <div class="card-body">
-                    <div class="d-flex justify-content-between">
-                      <span id="asr-bench-status">评测中...</span>
-                      <span id="asr-bench-progress-text">0%</span>
-                    </div>
-                    <div class="progress mt-2" style="height: 8px;">
-                      <div class="progress-bar progress-bar-striped progress-bar-animated" id="asr-bench-bar" style="width: 0%"></div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Benchmark结果 -->
-              <div id="asr-benchmark-result" class="d-none">
-                <div class="card mb-3">
-                  <div class="card-body">
-                    <h5 class="card-title"><i class="bi bi-trophy"></i> 排名</h5>
-                    <div class="table-responsive" id="asr-ranking-table"></div>
-                  </div>
-                </div>
-                <div class="card">
-                  <div class="card-body">
-                    <h5 class="card-title"><i class="bi bi-bar-chart"></i> 详细指标</h5>
-                    <div id="asr-detail-metrics"></div>
-                  </div>
-                </div>
-              </div>
-                </div><!-- end 运行测评 pane -->
-              </div><!-- end bench tab-content -->
-            </div><!-- end benchmark pane -->
-
-          </div><!-- /asr tab-content -->
+          </div>
         </div>
       </div>
 
     </div><!-- /tab-content -->
-  </div><!-- /app-content -->
-</div>
 
 <!-- ===================== Modal: MOS 结果 ===================== -->
 <div class="modal fade" id="mos-result-modal" tabindex="-1">
@@ -535,50 +586,20 @@
   </div>
 </div>
 
-<!-- ===================== Modal: 参考音频管理 ===================== -->
-<div class="modal fade" id="ref-audio-modal" tabindex="-1">
-  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+<!-- ===================== Modal: 使用手册 ===================== -->
+<div class="modal fade" id="user-guide-modal" tabindex="-1">
+  <div class="modal-dialog modal-fullscreen">
     <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title"><i class="bi bi-database-fill"></i> 参考音频管理</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      <div class="modal-header" style="background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:#fff;">
+        <h5 class="modal-title"><i class="bi bi-journal-text"></i> &nbsp;使用手册</h5>
+        <div class="btn-group btn-group-sm ms-3" role="group" id="guide-tabs">
+          <button type="button" class="btn btn-light active" data-guide="objective"><i class="bi bi-bar-chart-fill"></i> 客观听音测试</button>
+          <button type="button" class="btn btn-outline-light" data-guide="subjective"><i class="bi bi-people-fill"></i> 主观听音测试</button>
+        </div>
+        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
       </div>
-      <div class="modal-body">
-        <!-- 状态概览 -->
-        <div class="row g-2 mb-3" id="ref-status-cards">
-          <div class="col-6"><div class="stat-card"><div class="stat-value" id="ref-stat-count">0</div><div class="stat-label">参考音频</div></div></div>
-          <div class="col-6"><div class="stat-card"><div class="stat-value" id="ref-stat-size">0 B</div><div class="stat-label">总占用</div></div></div>
-        </div>
-
-        <!-- 上传 -->
-        <div class="card mb-3">
-          <div class="card-body">
-            <h5 class="card-title"><i class="bi bi-upload"></i> 上传参考音频</h5>
-            <div class="upload-zone upload-zone-sm" id="ref-upload-zone">
-              <i class="bi bi-cloud-arrow-up-fill upload-icon" style="font-size:2rem;margin-bottom:.4rem"></i>
-              <p class="mb-1" style="font-size:.88rem">点击选择参考音频文件</p>
-              <small class="text-muted">支持 .wav / .mp3 格式，可多选</small>
-              <input type="file" class="upload-input" id="ref-file-input" multiple accept=".wav,.mp3">
-            </div>
-            <div id="ref-upload-info" class="mt-2 d-none">
-              <span class="badge bg-info" id="ref-upload-count"></span>
-              <button class="btn btn-sm btn-primary ms-2" id="ref-upload-btn">
-                <i class="bi bi-cloud-upload"></i> 开始上传
-              </button>
-              <div class="spinner-border spinner-border-sm d-none ms-2" id="ref-upload-spinner"></div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 参考音频列表 -->
-        <div class="card">
-          <div class="card-body">
-            <h5 class="card-title"><i class="bi bi-list-ul"></i> 参考音频列表</h5>
-            <div id="ref-audio-list">
-              <div class="text-center text-muted py-4"><i class="bi bi-inbox"></i> 暂无参考音频</div>
-            </div>
-          </div>
-        </div>
+      <div class="modal-body p-0">
+        <iframe id="guide-frame" src="/objective_guide.html?v=20260826b" style="width:100%;height:100%;border:0;display:block;" title="使用手册"></iframe>
       </div>
     </div>
   </div>
@@ -599,6 +620,14 @@
           <div class="col-6"><label class="form-label">采样率</label><input type="text" class="form-control" id="ref-edit-samplerate" readonly></div>
         </div>
         <div class="mb-3"><label class="form-label">描述</label><textarea class="form-control" id="ref-edit-description" rows="2"></textarea></div>
+        <div class="mb-3">
+          <label class="form-label">参考类型</label>
+          <select class="form-select" id="ref-edit-type">
+            <option value="speech">人声（参与语音切分/匹配/WER）</option>
+            <option value="music">音乐（仅音乐质量评分）</option>
+          </select>
+          <small class="text-muted">改为「音乐」时会自动清除 WeNet 自动转录的文本</small>
+        </div>
         <div class="mb-3"><label class="form-label">Ground Truth 文本（用于 WER 评估）</label><textarea class="form-control" id="ref-edit-groundtruth" rows="3"></textarea></div>
       </div>
       <div class="modal-footer">
@@ -623,6 +652,23 @@
   </div>
 </div>
 
+<!-- ===================== Modal: 输入对话框 ===================== -->
+<div class="modal fade" id="prompt-modal" tabindex="-1">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+      <div class="modal-header"><h6 class="modal-title" id="prompt-modal-title">输入</h6><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+      <div class="modal-body">
+        <div id="prompt-modal-msg" class="mb-2"></div>
+        <input type="text" class="form-control" id="prompt-modal-input">
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+        <button class="btn btn-primary" id="prompt-modal-ok">确定</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- ===================== Modal: API 文档 ===================== -->
 <div class="modal fade" id="api-doc-modal" tabindex="-1">
   <div class="modal-dialog modal-xl modal-dialog-scrollable">
@@ -640,20 +686,19 @@
           <div class="row mt-2">
             <div class="col-md-6">
               <strong>JWT Bearer Token</strong>
-              <p class="small mb-1">通过 <code>POST /api/auth/login</code> 获取 token，在请求头中携带：</p>
+              <p class="small mb-1">通过 <code>POST /api/auth/login</code> 获取（CAS 启用时由后端代验 CAS 密码），在请求头中携带：</p>
               <pre class="bg-dark text-light p-1 rounded" style="font-size:11px"><code>Authorization: Bearer &lt;token&gt;</code></pre>
             </div>
             <div class="col-md-6">
-              <strong>X-API-Key</strong>（仅 ASR 外部接口）
-              <p class="small mb-1">在请求头中携带 API Key：</p>
-              <pre class="bg-dark text-light p-1 rounded" style="font-size:11px"><code>X-API-Key: &lt;your-key&gt;</code></pre>
+              <strong>短时效音频令牌</strong>（URL 透传）
+              <p class="small mb-1"><code>&lt;audio&gt;</code>/wavesurfer 等无法设请求头，先调 <code>GET /api/auth/audio-token</code> 换取 30 秒 <code>scope=audio</code> 令牌，嵌入 URL：</p>
+              <pre class="bg-dark text-light p-1 rounded" style="font-size:11px"><code>?token=&lt;音频令牌&gt;</code></pre>
             </div>
           </div>
           <div class="row mt-2">
             <div class="col-md-6">
-              <strong>Query Token</strong>（文件下载）
-              <p class="small mb-1">用于 <code>&lt;audio&gt;</code> 等无法设置请求头的场景：</p>
-              <pre class="bg-dark text-light p-1 rounded" style="font-size:11px"><code>?token=&lt;token&gt;</code></pre>
+              <strong>ListenAuth</strong>（听音作答）
+              <p class="small mb-1">听音端点强制内网 CAS 账号登录；会话归属校验 listener_id 须为当前用户名，越权返回 403。</p>
             </div>
             <div class="col-md-6">
               <strong>公开接口</strong>
@@ -666,9 +711,8 @@
         <ul class="nav nav-pills mb-3" id="api-doc-tabs" role="tablist">
           <li class="nav-item"><button class="nav-link active" data-bs-toggle="pill" data-bs-target="#api-doc-auth">认证</button></li>
           <li class="nav-item"><button class="nav-link" data-bs-toggle="pill" data-bs-target="#api-doc-mos">MOS评分</button></li>
-          <li class="nav-item"><button class="nav-link" data-bs-toggle="pill" data-bs-target="#api-doc-restoration">音频修复</button></li>
+          <li class="nav-item"><button class="nav-link" data-bs-toggle="pill" data-bs-target="#api-doc-subj">主观评测</button></li>
           <li class="nav-item"><button class="nav-link" data-bs-toggle="pill" data-bs-target="#api-doc-ref">参考音频</button></li>
-          <li class="nav-item"><button class="nav-link" data-bs-toggle="pill" data-bs-target="#api-doc-asr">ASR识别</button></li>
         </ul>
 
         <div class="tab-content">
@@ -677,13 +721,28 @@
           <div class="tab-pane fade show active" id="api-doc-auth">
             <h5 class="border-bottom pb-2"><i class="bi bi-key-fill"></i> 认证 Auth</h5>
 
+            <div class="alert alert-secondary mb-3">
+              <strong>双模式登录：</strong>服务端配置 <code>auth.cas_enabled</code> 决定登录方式。
+              开启时由后端代理 <code>tplogin.tp-link.com.cn</code> CAS 校验账号密码，按 TGC 判定成功，并签发自有 JWT；
+              关闭时降级为本地 <code>admin</code> 账号登录。邮箱白名单判定管理员，并区分分级权限。
+            </div>
+
+            <div class="card mb-3">
+              <div class="card-header fw-bold"><span class="badge bg-primary me-2">GET</span> /api/auth/config <span class="badge bg-secondary">公开</span></div>
+              <div class="card-body">
+                <p>返回认证配置（免认证）。前端据此决定展示 CAS 登录页还是本地登录页。</p>
+                <h6>响应</h6>
+<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>{"cas_enabled": true}</code></pre>
+              </div>
+            </div>
+
             <div class="card mb-3">
               <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/auth/login</div>
               <div class="card-body">
-                <p>用户登录并获取 JWT Token。Token 有效期由服务端配置决定。</p>
+                <p>用户登录并获取 JWT Token。CAS 启用时由后端代验 CAS 密码；否则走本地降级。Token 有效期由服务端配置决定。</p>
                 <h6>请求参数</h6>
                 <table class="table table-sm"><thead><tr><th>参数</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
-                <tbody><tr><td>username</td><td>String</td><td>是</td><td>用户名（OAuth2 form-data 格式）</td></tr>
+                <tbody><tr><td>username</td><td>String</td><td>是</td><td>用户名（CAS 启用时为邮箱前缀）</td></tr>
                 <tr><td>password</td><td>String</td><td>是</td><td>密码</td></tr></tbody></table>
                 <h6>响应</h6>
 <pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>{
@@ -692,8 +751,8 @@
 }</code></pre>
                 <h6>示例</h6>
 <pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>curl -X POST {BASE}/api/auth/login \
-  -F "username=admin" \
-  -F "password=admin123"</code></pre>
+  -F "username=<你的账号>" \
+  -F "password=<你的密码>"</code></pre>
               </div>
             </div>
 
@@ -713,6 +772,16 @@
 <pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>{"message": "登出成功"}</code></pre>
               </div>
             </div>
+
+            <div class="card mb-3">
+              <div class="card-header fw-bold"><span class="badge bg-primary me-2">GET</span> /api/auth/audio-token <span class="badge bg-warning text-dark">JWT</span></div>
+              <div class="card-body">
+                <p>签发短时效、受限作用域的音频令牌（<code>scope=audio</code>，30 秒过期）。</p>
+                <p class="small text-muted">MOS 结果页 / 主观评测听音页等无法设置请求头的场景，前端先用登录 JWT 调本接口换取音频令牌，再以 <code>?token=</code> 嵌入音频 URL。该令牌不含管理权限、有效期极短，即使经 URL（日志/Referer/历史记录）泄露，重放窗口与危害面均远小于登录 JWT。</p>
+                <h6>响应</h6>
+<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>{"token": "eyJhbGciOi...", "expires_in": 30}</code></pre>
+              </div>
+            </div>
           </div>
 
           <!-- ═══════════ 2. MOS 评分 ═══════════ -->
@@ -720,25 +789,32 @@
             <h5 class="border-bottom pb-2"><i class="bi bi-star-fill"></i> MOS 评分</h5>
             <p class="text-muted">MOS（Mean Opinion Score）评分系统：上传音频 → 提交任务 → 轮询/WebSocket 获取进度 → 下载 Excel 报告。</p>
 
+            <div class="alert alert-secondary mb-3">
+              <strong>可选指标：</strong>上传时可通过 <code>metrics</code> 指定计算项（JSON 数组字符串）。支持
+              <code>pesq</code>（PESQ）、<code>stoi</code>（STOI）、<code>sisdr</code>（SI-SDR）、<code>wer</code>（词错率，需参考转写）、<code>tcf</code>（音色还原度）、<code>dnsmos</code>（DNSMOS：OVRL/SIG/BAK/P808_MOS）、<code>nisqa</code>、<code>scoreq</code>、<code>utmos</code>，以及 6 个按训练集分的 DNSMOS-C/Pro 子指标
+              <code>dnsmosc_nisqa</code> / <code>dnsmosc_bvcc</code> / <code>dnsmosc_tencent</code> / <code>dnsmospro_nisqa</code> / <code>dnsmospro_bvcc</code> / <code>dnsmospro_vcc2018</code>。
+              带参考指标（pesq/stoi/sisdr/wer）需上传同名参考音频或匹配参考库。
+            </div>
+
             <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/mos/upload</div>
+              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/mos/upload <span class="badge bg-warning text-dark">JWT</span></div>
               <div class="card-body">
-                <p>上传音频文件（支持批量），返回 task_id 用于后续操作。</p>
+                <p>上传音频文件（支持批量），返回 task_id 用于后续操作。任务归属当前登录用户。</p>
                 <h6>请求参数（multipart/form-data）</h6>
                 <table class="table table-sm"><thead><tr><th>参数</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
                 <tbody><tr><td>files</td><td>File[]</td><td>是</td><td>音频文件列表，支持 .wav/.mp3/.flac 等格式</td></tr>
-                <tr><td>metrics</td><td>String(JSON)</td><td>否</td><td>可选评分指标配置，JSON 字符串</td></tr></tbody></table>
+                <tr><td>metrics</td><td>String(JSON)</td><td>否</td><td>评分指标配置，JSON 数组字符串，如 <code>'["pesq","stoi","dnsmos"]'</code>；缺省用全部默认指标</td></tr></tbody></table>
                 <h6>响应</h6>
 <pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>{
   "task_id": "uuid-string",
-  "message": "上传成功",
-  "file_count": 3
+  "files": ["audio1.wav", "audio2.wav"],
+  "message": "成功上传 2 个文件"
 }</code></pre>
               </div>
             </div>
 
             <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/mos/process/{task_id}</div>
+              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/mos/process/{task_id} <span class="badge bg-warning text-dark">JWT</span></div>
               <div class="card-body">
                 <p>提交 MOS 评分任务到计算队列。上传完成后必须调用此接口开始评分。</p>
                 <h6>路径参数</h6>
@@ -748,7 +824,7 @@
             </div>
 
             <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-primary me-2">GET</span> /api/mos/tasks/{task_id}</div>
+              <div class="card-header fw-bold"><span class="badge bg-primary me-2">GET</span> /api/mos/tasks/{task_id} <span class="badge bg-warning text-dark">JWT</span></div>
               <div class="card-body">
                 <p>获取单个任务状态和结果。任务完成后 response 中包含完整评分数据。</p>
                 <h6>响应字段</h6>
@@ -764,26 +840,41 @@
 
             <h6 class="mt-3">其他端点</h6>
             <table class="table table-sm table-hover">
-              <thead><tr><th style="width:80px">方法</th><th style="width:230px">路径</th><th>说明</th><th style="width:70px">认证</th></tr></thead>
+              <thead><tr><th style="width:80px">方法</th><th style="width:260px">路径</th><th>说明</th><th style="width:70px">认证</th></tr></thead>
               <tbody>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/mos/tasks</code></td><td>获取当前用户所有任务列表（分页）</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/mos/tasks</code></td><td>当前用户任务列表（管理员可见全部，普通用户仅自己的）</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/mos/history</code></td><td>分页历史任务，按自然日归类（<code>?page=&amp;page_size=&amp;date=YYYY-MM-DD</code>）</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
                 <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/mos/results/{task_id}</code></td><td>获取任务详细评分结果数据</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
                 <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/mos/download/{task_id}</code></td><td>下载评分结果 Excel 文件</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/mos/audio/{task_id}/{filename}</code></td><td>获取原始音频（试听），支持 ?token= 查询参数</td><td><span class="badge bg-info">Token</span></td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/mos/audio/{task_id}/{filename}</code></td><td>获取原始音频（试听），支持 ?token= 音频令牌</td><td><span class="badge bg-info">Token</span></td></tr>
                 <tr><td><span class="badge bg-danger">DELETE</span></td><td><code>/api/mos/tasks/{task_id}</code></td><td>删除任务及关联文件</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
                 <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/mos/performance</code></td><td>获取 MOS 计算性能统计</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/mos/performance/reset</code></td><td>重置性能统计计数</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
                 <tr><td><span class="badge bg-info">WS</span></td><td><code>/api/mos/ws/{task_id}</code></td><td>WebSocket 实时进度推送（公开）</td><td><span class="badge bg-secondary">公开</span></td></tr>
               </tbody>
             </table>
 
+            <h6 class="mt-3">任务列表 / 历史项字段</h6>
+            <p class="small text-muted"><code>/tasks</code> 与 <code>/history</code> 返回的每一项均含以下摘要字段：</p>
+            <table class="table table-sm"><thead><tr><th>字段</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td>task_id / status / progress / message</td><td>任务标识与状态</td></tr>
+              <tr><td>files / file_count / file_summary</td><td>文件名列表、数量、前两个文件名摘要</td></tr>
+              <tr><td>created_at / updated_at / duration_seconds</td><td>创建/更新时间与耗时</td></tr>
+              <tr><td>selected_metrics / metric_count / metric_names</td><td>选用指标 key 列表、数量、显示名</td></tr>
+              <tr><td>score_summary</td><td>综合得分摘要（avg/min/max/count，读结果文件）</td></tr>
+            </tbody></table>
+            <p class="small text-muted"><code>/history</code> 额外返回分页与归类：<code>total / page / page_size / total_pages / date / categories</code>（categories 按自然日统计任务数，未知日期排末尾）。</p>
+
             <h6 class="mt-3">典型调用流程</h6>
 <pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code># 1. 登录获取 token
-TOKEN=$(curl -s -X POST {BASE}/api/auth/login -F "username=admin" -F "password=admin123" | jq -r '.access_token')
+TOKEN=$(curl -s -X POST {BASE}/api/auth/login -F "username=<你的账号>" -F "password=<你的密码>" | jq -r '.access_token')
 
-# 2. 上传音频
+# 2. 上传音频（可选指定指标）
 TASK_ID=$(curl -s -X POST {BASE}/api/mos/upload \
   -H "Authorization: Bearer $TOKEN" \
-  -F "files=@audio1.wav" -F "files=@audio2.wav" | jq -r '.task_id')
+  -F "files=@audio1.wav" -F "files=@audio2.wav" \
+  -F 'metrics=["pesq","stoi","dnsmos"]' | jq -r '.task_id')
 
 # 3. 提交处理
 curl -X POST {BASE}/api/mos/process/$TASK_ID -H "Authorization: Bearer $TOKEN"
@@ -795,91 +886,81 @@ curl -s {BASE}/api/mos/tasks/$TASK_ID -H "Authorization: Bearer $TOKEN" | jq '.s
 curl -o result.xlsx {BASE}/api/mos/download/$TASK_ID -H "Authorization: Bearer $TOKEN"</code></pre>
           </div>
 
-          <!-- ═══════════ 3. 音频修复 ═══════════ -->
-          <div class="tab-pane fade" id="api-doc-restoration">
-            <h5 class="border-bottom pb-2"><i class="bi bi-tools"></i> 音频修复</h5>
-            <p class="text-muted">音频降噪/去混响/超分等修复处理，支持单文件和批量模式。</p>
+          <!-- ═══════════ 3. 主观评测 ═══════════ -->
+          <div class="tab-pane fade" id="api-doc-subj">
+            <h5 class="border-bottom pb-2"><i class="bi bi-people-fill"></i> 主观评测 Subjective</h5>
+            <p class="text-muted">主观听音评测：创建实验 → 上传刺激音频 → 激活 → 听音人登录作答（先播后评、断点续传）→ 属主查看汇总统计/明细/导出 PDF。</p>
 
-            <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-primary me-2">GET</span> /api/restoration/algorithms</div>
-              <div class="card-body">
-                <p>获取所有可用的音频修复算法列表及其参数信息。</p>
-<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>curl -H "Authorization: Bearer &lt;token&gt;" {BASE}/api/restoration/algorithms</code></pre>
-              </div>
+            <div class="alert alert-secondary mb-3">
+              <strong>鉴权与归属：</strong>实验管理端点需登录 JWT，写操作限属主或管理员。听音作答端点（<code>/listen/*</code>、<code>/audio</code>、<code>/compare</code>）强制内网 CAS 账号登录（<code>ListenAuth</code>），听音人标识取登录用户名，原始 IP 记录备查；音频/特征端点凭短时效 <code>scope=audio</code> 令牌经 <code>?token=</code> 透传。会话归属校验：作答/恢复/完成均要求 <code>listener_id</code> 等于当前登录用户名，越权返回 403。
             </div>
 
-            <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/restoration/upload</div>
-              <div class="card-body">
-                <p>上传单个音频文件并指定修复算法。</p>
-                <h6>请求参数</h6>
-                <table class="table table-sm"><thead><tr><th>参数</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
-                <tbody><tr><td>file</td><td>File</td><td>是</td><td>音频文件</td></tr>
-                <tr><td>algorithm</td><td>String</td><td>是</td><td>修复算法名称（从 /algorithms 获取）</td></tr></tbody></table>
-              </div>
+            <div class="alert alert-info mb-3">
+              <strong>结果脱敏：</strong>汇总统计与逐条明细中的听音人标识统一展示为「听音人 1 / 2 / 3…」序号（按 listener_id 字典序稳定编号），不暴露登录账号或 IP；后端仍以原 listener_id 做属主校验。
             </div>
 
-            <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/restoration/process/{task_id}</div>
-              <div class="card-body">
-                <p>提交修复任务到处理队列。</p>
-              </div>
-            </div>
-
-            <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/restoration/batch/upload</div>
-              <div class="card-body">
-                <p>批量上传音频文件并立即开始修复处理（一步完成上传+处理）。</p>
-                <h6>请求参数</h6>
-                <table class="table table-sm"><thead><tr><th>参数</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
-                <tbody><tr><td>files</td><td>File[]</td><td>是</td><td>多个音频文件</td></tr>
-                <tr><td>algorithm</td><td>String</td><td>是</td><td>修复算法名称</td></tr></tbody></table>
-              </div>
-            </div>
-
-            <h6 class="mt-3">单文件修复完整端点</h6>
+            <h6>① 实验管理 <span class="badge bg-warning text-dark">JWT</span></h6>
             <table class="table table-sm table-hover">
-              <thead><tr><th style="width:80px">方法</th><th style="width:250px">路径</th><th>说明</th><th style="width:70px">认证</th></tr></thead>
+              <thead><tr><th style="width:80px">方法</th><th style="width:300px">路径</th><th>说明</th></tr></thead>
               <tbody>
-                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/restoration/upload-batch</code></td><td>批量上传音频文件</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/restoration/tasks</code></td><td>获取当前用户所有任务列表</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/restoration/tasks/{task_id}</code></td><td>获取任务状态与结果</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/restoration/source/{task_id}</code></td><td>获取原始音频（试听对比），支持 ?token=</td><td><span class="badge bg-info">Token</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/restoration/download/{task_id}</code></td><td>下载修复后的音频文件，支持 ?token=</td><td><span class="badge bg-info">Token</span></td></tr>
-                <tr><td><span class="badge bg-danger">DELETE</span></td><td><code>/api/restoration/tasks/{task_id}</code></td><td>删除任务及关联文件</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/restoration/gpu-status</code></td><td>获取 GPU 显存使用状态</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-info">WS</span></td><td><code>/api/restoration/ws/{task_id}</code></td><td>WebSocket 实时进度推送（公开）</td><td><span class="badge bg-secondary">公开</span></td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/subjective/experiments</code></td><td>创建实验（draft 态）。体：<code>{name, type, config, stimuli[]}</code>；type ∈ mos/mos_ref/mushra/abx/detection</td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/experiments</code></td><td>列出全部实验（倒序），附 completed_sessions 已完成人数</td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/experiments/active/list</code></td><td>列出可参与的活跃实验（仅需登录，供听音子视图）</td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/experiments/{exp_id}</code></td><td>获取实验详情</td></tr>
+                <tr><td><span class="badge bg-warning">PUT</span></td><td><code>/api/subjective/experiments/{exp_id}</code></td><td>更新配置（仅 draft 态，限 name/config/stimuli，过滤危险字段）</td></tr>
+                <tr><td><span class="badge bg-warning">PATCH</span></td><td><code>/api/subjective/experiments/{exp_id}/rename</code></td><td>重命名（任意状态均可，仅改 name）</td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/subjective/experiments/{exp_id}/stimuli</code></td><td>上传刺激音频（multipart，仅 draft 态）</td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/subjective/experiments/{exp_id}/activate</code></td><td>激活：draft→active，校验刺激能否编排试次；closed 重激活生成新 token</td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/subjective/experiments/{exp_id}/close</code></td><td>关闭：active→closed，停止接收作答</td></tr>
+                <tr><td><span class="badge bg-danger">DELETE</span></td><td><code>/api/subjective/experiments/{exp_id}</code></td><td>删除实验（须用完整 UUID）</td></tr>
               </tbody>
             </table>
 
-            <h6 class="mt-3">批量修复端点</h6>
+            <h6>② 听音作答 <span class="badge bg-warning text-dark">ListenAuth</span></h6>
             <table class="table table-sm table-hover">
-              <thead><tr><th style="width:80px">方法</th><th style="width:275px">路径</th><th>说明</th><th style="width:70px">认证</th></tr></thead>
+              <thead><tr><th style="width:80px">方法</th><th style="width:320px">路径</th><th>说明</th></tr></thead>
               <tbody>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/restoration/batch/tasks</code></td><td>批量任务列表</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/restoration/batch/tasks/{batch_id}</code></td><td>批量任务状态</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/restoration/batch/download/{batch_id}/{filename}</code></td><td>下载批量结果中的单个文件</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-danger">DELETE</span></td><td><code>/api/restoration/batch/tasks/{batch_id}</code></td><td>删除批量任务</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/listen/{exp_id}</code></td><td>获取实验信息与刺激列表（含音频URL，需实验 active）</td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/subjective/listen/{exp_id}/start</code></td><td>开始会话，返回 session_id 与固化 trials 序列；listener_id 强制取登录用户名</td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/subjective/listen/{exp_id}/answer</code></td><td>提交单条作答（幂等覆盖）。体：<code>{session_id, trial_index, stimulus_id, score?, choice?, dimensions?, response_time_ms?}</code></td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/subjective/listen/{exp_id}/answer/batch</code></td><td>批量提交（MUSHRA 一屏多条件用）。体：<code>{session_id, answers[]}</code></td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/subjective/listen/{exp_id}/progress</code></td><td>记录当前试次位置（断点续传）。体：<code>{session_id, current_trial}</code></td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/listen/{exp_id}/resume?session_id=</code></td><td>恢复会话：返回 trials/当前试次/已答索引（校验归属，他人或历史 ip: 会话返回 403）</td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/subjective/listen/{exp_id}/finish</code></td><td>完成会话。体：<code>{session_id}</code></td></tr>
+                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/subjective/listen/{exp_id}/reopen</code></td><td>重新打开已完成会话供回改。体：<code>{session_id}</code></td></tr>
               </tbody>
             </table>
 
-            <h6 class="mt-3">典型调用流程</h6>
-<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code># 单文件修复
-TOKEN=$(curl -s -X POST {BASE}/api/auth/login -F "username=admin" -F "password=admin123" | jq -r '.access_token')
+            <h6>③ 音频 / 特征对比 <span class="badge bg-info">Token</span></h6>
+            <table class="table table-sm table-hover">
+              <thead><tr><th style="width:80px">方法</th><th style="width:300px">路径</th><th>说明</th></tr></thead>
+              <tbody>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/audio/{exp_id}/{filename}</code></td><td>刺激音频流，凭 <code>?token=&lt;音频令牌&gt;</code>（require_audio_token 校验）</td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/compare/{exp_id}/{stimulus_id}</code></td><td>样本 vs 参考音频特征对比 JSON（mos_ref 用，优先读盘上预计算结果）</td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/experiments/{exp_id}/compare-status</code></td><td>查询 mos_ref 特征预计算进度（属主/管理员）</td></tr>
+              </tbody>
+            </table>
 
-TASK_ID=$(curl -s -X POST {BASE}/api/restoration/upload \
-  -H "Authorization: Bearer $TOKEN" \
-  -F "file=@noisy.wav" -F "algorithm=denoiser" | jq -r '.task_id')
+            <h6>④ 结果分析 <span class="badge bg-warning text-dark">JWT</span> <span class="badge bg-secondary">属主/管理员</span></h6>
+            <table class="table table-sm table-hover">
+              <thead><tr><th style="width:80px">方法</th><th style="width:300px">路径</th><th>说明</th></tr></thead>
+              <tbody>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/experiments/{exp_id}/results</code></td><td>汇总统计：per_condition / per_listener（脱敏序号）/ ICC(C,1) 一致性 / 异常听音人标记</td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/experiments/{exp_id}/results/detail</code></td><td>逐条作答明细（<code>?only_completed=true</code> 默认），听音人列脱敏</td></tr>
+                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/subjective/experiments/{exp_id}/results/export</code></td><td>导出完整 PDF 报表（封面 + matplotlib 图表 + 汇总表 + 逐条明细）</td></tr>
+              </tbody>
+            </table>
 
-curl -X POST {BASE}/api/restoration/process/$TASK_ID -H "Authorization: Bearer $TOKEN"
-
-# 等待完成后下载
-curl -o restored.wav {BASE}/api/restoration/download/$TASK_ID -H "Authorization: Bearer $TOKEN"
-
-# 批量修复（一步完成）
-curl -X POST {BASE}/api/restoration/batch/upload \
-  -H "Authorization: Bearer $TOKEN" \
-  -F "files=@a.wav" -F "files=@b.wav" -F "algorithm=denoiser"</code></pre>
+            <h6 class="mt-3">支持的评价类型</h6>
+            <table class="table table-sm"><thead><tr><th>type</th><th>说明</th></tr></thead>
+              <tbody>
+                <tr><td><code>mos</code></td><td>MOS 五分制，单样本绝对评分（档位数可配 <code>config.scale_steps</code>，默认 5 档整数；可设 9 档半档 1.0–5.0）</td></tr>
+                <tr><td><code>mos_ref</code></td><td>带参考 MOS，先听参考再打 1–5 分，附音频特征对比面板</td></tr>
+                <tr><td><code>mushra</code></td><td>MUSHRA 多条件 0–100 滑块比较评分</td></tr>
+                <tr><td><code>abx</code></td><td>偏好比较 A/B 二选一（配对策略可配：平衡正则/全量/手动指定）</td></tr>
+                <tr><td><code>detection</code></td><td>异常检测，判断有无异常，求感知阈值</td></tr>
+              </tbody>
+            </table>
           </div>
 
           <!-- ═══════════ 4. 参考音频 ═══════════ -->
@@ -941,201 +1022,6 @@ curl -X POST {BASE}/api/restoration/batch/upload \
             </table>
           </div>
 
-          <!-- ═══════════ 5. ASR 语音识别 ═══════════ -->
-          <div class="tab-pane fade" id="api-doc-asr">
-            <h5 class="border-bottom pb-2"><i class="bi bi-mic-fill"></i> ASR 语音识别</h5>
-            <p class="text-muted">Automatic Speech Recognition：语音转文字、算法对比评测（Benchmark）、公开测评榜单。</p>
-
-            <!-- 5a. 外部 API -->
-            <h6><i class="bi bi-box-arrow-up-right"></i> 第三方调用接口（外部 API）</h6>
-
-            <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/asr/v1/recognize <span class="badge bg-info">X-API-Key / JWT</span></div>
-              <div class="card-body">
-                <p>核心识别接口：上传音频文件，同步返回转写结果。支持 <strong>X-API-Key</strong> 或 <strong>JWT Bearer Token</strong> 两种认证方式。</p>
-                <h6>请求参数（multipart/form-data）</h6>
-                <table class="table table-sm"><thead><tr><th>参数</th><th>类型</th><th>必填</th><th>默认值</th><th>说明</th></tr></thead>
-                <tbody>
-                  <tr><td>audio_file</td><td>File</td><td>是</td><td>-</td><td>音频文件，支持 .wav/.mp3/.flac 等</td></tr>
-                  <tr><td>algorithm</td><td>String</td><td>否</td><td>paraformer-large</td><td>ASR 算法名称</td></tr>
-                  <tr><td>language</td><td>String</td><td>否</td><td>zh</td><td>语言代码（zh/en）</td></tr>
-                </tbody></table>
-                <h6>响应</h6>
-<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>{
-  "text": "今天天气真好适合出去散步",
-  "language": "zh",
-  "rtf": 0.0342,
-  "processing_time": 0.891,
-  "segments": [
-    {"start": 0.0, "end": 1.2, "text": "今天天气真好", "confidence": 0.98},
-    {"start": 1.2, "end": 2.8, "text": "适合出去散步", "confidence": 0.95}
-  ]
-}</code></pre>
-                <h6>示例</h6>
-<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code># 使用 X-API-Key 认证
-curl -X POST {BASE}/api/asr/v1/recognize \
-  -H "X-API-Key: your-api-key" \
-  -F "audio_file=@speech.wav" \
-  -F "algorithm=paraformer-large" \
-  -F "language=zh"
-
-# 使用 JWT 认证
-curl -X POST {BASE}/api/asr/v1/recognize \
-  -H "Authorization: Bearer &lt;token&gt;" \
-  -F "audio_file=@speech.wav"</code></pre>
-              </div>
-            </div>
-
-            <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-primary me-2">GET</span> /api/asr/v1/algorithms <span class="badge bg-success">公开</span></div>
-              <div class="card-body">
-                <p>获取所有可用 ASR 算法列表，无需认证。</p>
-<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>curl {BASE}/api/asr/v1/algorithms</code></pre>
-              </div>
-            </div>
-
-            <!-- 5b. 转写任务 -->
-            <h6 class="mt-4"><i class="bi bi-journal-text"></i> 转写任务（Web 端使用）</h6>
-
-            <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/asr/transcribe</div>
-              <div class="card-body">
-                <p>上传单个音频文件创建转写任务。返回 task_id，通过 WebSocket 或轮询获取结果。</p>
-                <h6>请求参数（multipart/form-data）</h6>
-                <table class="table table-sm"><thead><tr><th>参数</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
-                <tbody>
-                  <tr><td>audio_file</td><td>File</td><td>是</td><td>音频文件</td></tr>
-                  <tr><td>algorithm</td><td>String</td><td>否</td><td>ASR 算法名称</td></tr>
-                  <tr><td>language</td><td>String</td><td>否</td><td>语言代码（zh/en），默认 zh</td></tr>
-                  <tr><td>reference_text</td><td>String</td><td>否</td><td>参考文本（用于自动计算 CER）</td></tr>
-                </tbody></table>
-              </div>
-            </div>
-
-            <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/asr/transcribe/batch</div>
-              <div class="card-body">
-                <p>批量上传多个音频文件进行转写。</p>
-                <h6>请求参数</h6>
-                <table class="table table-sm"><thead><tr><th>参数</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
-                <tbody>
-                  <tr><td>files</td><td>File[]</td><td>是</td><td>多个音频文件</td></tr>
-                  <tr><td>algorithm</td><td>String</td><td>否</td><td>ASR 算法名称</td></tr>
-                  <tr><td>reference_texts</td><td>String(JSON)</td><td>否</td><td>参考文本 JSON 字符串</td></tr></tbody></table>
-              </div>
-            </div>
-
-            <h6 class="mt-3">任务管理端点</h6>
-            <table class="table table-sm table-hover">
-              <thead><tr><th style="width:80px">方法</th><th style="width:250px">路径</th><th>说明</th><th style="width:70px">认证</th></tr></thead>
-              <tbody>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/algorithms</code></td><td>获取所有算法及初始化状态</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/asr/algorithms/{name}/initialize</code></td><td>初始化/加载算法模型到内存</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/asr/algorithms/{name}/unload</code></td><td>卸载算法释放 GPU 显存</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/tasks</code></td><td>获取当前用户所有转写任务</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/tasks/{task_id}</code></td><td>获取任务状态与转写结果</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/asr/tasks/{task_id}/cancel</code></td><td>取消正在执行的任务</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-danger">DELETE</span></td><td><code>/api/asr/tasks/{task_id}</code></td><td>删除任务及关联文件</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-              </tbody>
-            </table>
-
-            <h6 class="mt-3">典型调用流程</h6>
-<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>TOKEN=$(curl -s -X POST {BASE}/api/auth/login -F "username=admin" -F "password=admin123" | jq -r '.access_token')
-
-# 初始化算法
-curl -X POST {BASE}/api/asr/algorithms/paraformer-large/initialize \
-  -H "Authorization: Bearer $TOKEN"
-
-# 上传转写
-TASK_ID=$(curl -s -X POST {BASE}/api/asr/transcribe \
-  -H "Authorization: Bearer $TOKEN" \
-  -F "audio_file=@speech.wav" \
-  -F "algorithm=paraformer-large" \
-  -F "reference_text=今天天气真好" | jq -r '.task_id')
-
-# 轮询结果
-while true; do
-  STATUS=$(curl -s {BASE}/api/asr/tasks/$TASK_ID -H "Authorization: Bearer $TOKEN" | jq -r '.status')
-  if [ "$STATUS" = "completed" ]; then break; fi
-  sleep 1
-done
-
-# 获取转写文本
-curl -s {BASE}/api/asr/tasks/$TASK_ID -H "Authorization: Bearer $TOKEN" | jq '.result.text'</code></pre>
-
-            <!-- 5c. Benchmark -->
-            <h6 class="mt-4"><i class="bi bi-graph-up"></i> Benchmark 测评</h6>
-
-            <div class="card mb-3">
-              <div class="card-header fw-bold"><span class="badge bg-success me-2">POST</span> /api/asr/benchmark/run</div>
-              <div class="card-body">
-                <p>启动 ASR 算法 Benchmark 评测。已评测过的（算法+数据集）组合会自动读取缓存，不重复计算。</p>
-                <h6>请求体 (JSON)</h6>
-<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code>{
-  "algorithms": ["paraformer-large", "sensevoice-small"],
-  "dataset": "builtin",
-  "max_samples": 100,
-  "metrics": ["cer", "wer", "rtf"]
-}</code></pre>
-                <table class="table table-sm"><thead><tr><th>字段</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
-                <tbody>
-                  <tr><td>algorithms</td><td>String[]</td><td>是</td><td>待评测的算法名称列表</td></tr>
-                  <tr><td>dataset</td><td>String</td><td>是</td><td>数据集标识（如 builtin/aishell1_test）</td></tr>
-                  <tr><td>max_samples</td><td>Int</td><td>否</td><td>最大评测样本数，默认 100</td></tr>
-                  <tr><td>metrics</td><td>String[]</td><td>否</td><td>评测指标，默认 ["cer","wer","rtf"]</td></tr>
-                </tbody></table>
-              </div>
-            </div>
-
-            <h6 class="mt-3">Benchmark 端点</h6>
-            <table class="table table-sm table-hover">
-              <thead><tr><th style="width:80px">方法</th><th style="width:255px">路径</th><th>说明</th><th style="width:70px">认证</th></tr></thead>
-              <tbody>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/datasets</code></td><td>获取可用评测数据集列表</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/benchmark</code></td><td>获取所有 Benchmark 列表</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/benchmark/{bench_id}</code></td><td>获取 Benchmark 状态与结果</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/benchmark/{bench_id}/ranking</code></td><td>获取 Benchmark 排名</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/benchmark/{bench_id}/report</code></td><td>下载评测报告（支持 ?token= &amp; ?format=json）</td><td><span class="badge bg-info">Token</span></td></tr>
-              </tbody>
-            </table>
-
-            <h6 class="mt-3">Benchmark 调用示例</h6>
-<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code># 启动测评
-BENCH_ID=$(curl -s -X POST {BASE}/api/asr/benchmark/run \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"algorithms":["paraformer-large"],"dataset":"builtin","max_samples":50}' | jq -r '.bench_id')
-
-# 轮询状态
-curl -s {BASE}/api/asr/benchmark/$BENCH_ID -H "Authorization: Bearer $TOKEN" | jq '{status,progress}'
-
-# 下载报告
-curl -o report.json "{BASE}/api/asr/benchmark/$BENCH_ID/report?token=$TOKEN&format=json"</code></pre>
-
-            <!-- 5d. 榜单 -->
-            <h6 class="mt-4"><i class="bi bi-trophy-fill"></i> 测评榜单（公开）</h6>
-            <table class="table table-sm table-hover">
-              <thead><tr><th style="width:80px">方法</th><th style="width:255px">路径</th><th>说明</th><th style="width:70px">认证</th></tr></thead>
-              <tbody>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/leaderboard</code></td><td>获取所有数据集的完整榜单</td><td><span class="badge bg-success">公开</span></td></tr>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/leaderboard/{dataset_key}</code></td><td>获取指定数据集的排序榜单</td><td><span class="badge bg-success">公开</span></td></tr>
-                <tr><td><span class="badge bg-success">POST</span></td><td><code>/api/asr/leaderboard/refresh</code></td><td>手动刷新榜单（从历史结果重建）</td><td><span class="badge bg-warning text-dark">JWT</span></td></tr>
-              </tbody>
-            </table>
-<pre class="bg-dark text-light p-2 rounded" style="font-size:12px"><code># 公开接口，无需认证
-curl {BASE}/api/asr/leaderboard/builtin | jq '.entries[:3]'</code></pre>
-
-            <!-- 5e. 健康检查 -->
-            <h6 class="mt-4"><i class="bi bi-heart-pulse"></i> 健康检查</h6>
-            <table class="table table-sm table-hover">
-              <thead><tr><th style="width:80px">方法</th><th style="width:200px">路径</th><th>说明</th><th style="width:70px">认证</th></tr></thead>
-              <tbody>
-                <tr><td><span class="badge bg-primary">GET</span></td><td><code>/api/asr/health</code></td><td>GPU/队列/模型就绪状态，公开</td><td><span class="badge bg-success">公开</span></td></tr>
-                <tr><td><span class="badge bg-info">WS</span></td><td><code>/api/asr/ws/{task_id}</code></td><td>WebSocket 实时进度推送，公开</td><td><span class="badge bg-secondary">公开</span></td></tr>
-              </tbody>
-            </table>
-          </div>
-
         </div><!-- /tab-content -->
 
         <!-- 认证标识说明 -->
@@ -1144,8 +1030,8 @@ curl {BASE}/api/asr/leaderboard/builtin | jq '.entries[:3]'</code></pre>
             <strong>认证标识说明：</strong>
             <span class="badge bg-success">公开</span> 无需认证 &nbsp;
             <span class="badge bg-warning text-dark">JWT</span> Bearer Token &nbsp;
-            <span class="badge bg-info">Token</span> Query Token / JWT &nbsp;
-            <span class="badge bg-info">X-API-Key</span> 仅限 ASR 外部接口
+            <span class="badge bg-info">Token</span> Query Token / 短时效音频令牌 &nbsp;
+            <span class="badge bg-warning text-dark">ListenAuth</span> 内网账号登录（听音作答专用）
           </small>
         </div>
       </div><!-- /modal-body -->
@@ -1156,11 +1042,136 @@ curl {BASE}/api/asr/leaderboard/builtin | jq '.entries[:3]'</code></pre>
 <!-- ===================== Audio 元素（隐藏） ===================== -->
 <audio id="audio-player" style="display:none"></audio>
 
+<!-- ===================== Modal: 更新日志 ===================== -->
+<div class="modal fade" id="changelog-modal" tabindex="-1">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-stars"></i> 更新日志</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body" id="changelog-body">
+        <div class="text-center py-4"><div class="spinner-border" role="status"></div></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Modal: 留言板 ===================== -->
+<div class="modal fade" id="feedback-modal" tabindex="-1">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-chat-dots"></i> 留言板 · 改进需求</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body" id="feedback-body">
+        <!-- 留言提交区 -->
+        <div class="card mb-3">
+          <div class="card-body">
+            <div class="mb-2">
+              <label class="form-label small text-muted">署名（可选，默认为您的登录账号）</label>
+              <input type="text" class="form-control form-control-sm" id="feedback-author" maxlength="64" placeholder="匿名用户">
+            </div>
+            <div class="mb-2">
+              <label class="form-label small text-muted">改进需求 / 留言内容</label>
+              <textarea class="form-control" id="feedback-content" rows="3" maxlength="2000" placeholder="请描述您对项目的改进建议或遇到的问题…"></textarea>
+              <div class="d-flex justify-content-between mt-1">
+                <small class="text-muted">您的留言会记录提交时间与登录账号，供开发跟进。</small>
+                <small class="text-muted"><span id="feedback-char-count">0</span>/2000</small>
+              </div>
+            </div>
+            <div class="text-end">
+              <button class="btn btn-primary btn-sm" id="feedback-submit-btn"><i class="bi bi-send"></i> 提交留言</button>
+            </div>
+          </div>
+        </div>
+        <!-- 留言列表 -->
+        <h6 class="text-muted"><i class="bi bi-chat-left-text"></i> 历史留言</h6>
+        <div id="feedback-list">
+          <div class="text-center text-muted py-3"><i class="bi bi-inbox"></i> 暂无留言</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline-secondary btn-sm" id="feedback-refresh-btn"><i class="bi bi-arrow-clockwise"></i> 刷新</button>
+        <button class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Modal: 主观评测 实验 创建/编辑 ===================== -->
+<div class="modal fade" id="subj-exp-modal" tabindex="-1">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-clipboard-plus"></i> <span id="subj-exp-modal-title">新建实验</span></h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="mb-3"><label class="form-label">实验名称</label><input type="text" class="form-control" id="subj-exp-name" placeholder="如 编解码器A/B对比"></div>
+        <div class="mb-3">
+          <label class="form-label">打分类型</label>
+          <select class="form-select" id="subj-exp-type">
+            <option value="mos">MOS 五分制（单样本绝对评分）</option>
+            <option value="mos_ref">带参考 MOS（先听参考再打 1-5 分，附音频特征对比）</option>
+            <option value="mushra">MUSHRA 比较评分（多条件0-100滑块）</option>
+            <option value="abx">偏好比较（A/B 二选一，更喜欢哪个）</option>
+            <option value="detection">异常检测（判断有无异常，求感知阈值）</option>
+          </select>
+        </div>
+
+        <!-- 类型特化配置区 -->
+        <div id="subj-exp-config-area" class="mb-3"></div>
+
+        <!-- 刺激音频管理（按类型分区的编辑界面） -->
+        <div class="mb-3">
+          <label class="form-label">音频样本</label>
+          <div class="upload-zone upload-zone-sm" id="subj-stim-upload-zone">
+            <i class="bi bi-cloud-arrow-up"></i>
+            <small>点击选择音频文件上传</small>
+            <input type="file" class="upload-input" id="subj-stim-file-input" multiple accept=".wav,.mp3,.flac,.ogg,.m4a">
+          </div>
+        </div>
+        <div id="subj-stim-editor" class="mb-3"><!-- 按类型渲染的分区编辑器 --></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+        <button class="btn btn-primary" id="subj-exp-save-btn">保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Modal: 主观评测 结果分析 ===================== -->
+<div class="modal fade" id="subj-result-modal" tabindex="-1">
+  <div class="modal-dialog modal-xl">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-graph-up"></i> 结果分析 — <span id="subj-result-title"></span></h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body" id="subj-result-body">
+        <div class="text-center py-4"><div class="spinner-border" role="status"></div></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-success btn-sm" id="subj-result-export-btn"><i class="bi bi-download"></i> 导出 PDF 报表</button>
+        <button class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- ===================== Scripts ===================== -->
 <!-- app.js 放在前面：本地小文件先加载，立即执行认证切换页面 -->
-<script src="js/app.js"></script>
+<script src="js/app.js?v=20261120c"></script>
+<script src="js/diagnosis.js?v=20261121a"></script>
+<script src="js/subjective.js?v=20261120c"></script>
 <!-- CDN 依赖脚本放在后面：不阻塞页面展示，后台加载 -->
-<script src="https://cdn.bootcdn.net/ajax/libs/twitter-bootstrap/5.3.3/js/bootstrap.bundle.min.js"></script>
-<script src="https://cdn.bootcdn.net/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script src="vendor/js/bootstrap.bundle.min.js"></script>
+<script src="vendor/js/chart.umd.min.js"></script>
 </body>
 </html>

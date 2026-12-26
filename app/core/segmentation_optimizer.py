@@ -65,6 +65,8 @@ class SegmentMatch:
     wer: float           # WER（副产品）
     wcorr: float         # 字正确率（副产品）
     method: str          # 匹配方法标识
+    char_start: int = -1 # 匹配段在测试转写中的起始字符位置（供重对齐占位校验）
+    char_end: int = -1   # 匹配段在测试转写中的结束字符位置（含端点）
 
 
 @dataclass
@@ -384,10 +386,17 @@ class WeNetSegmentationMatcher:
 
             count = 0
             audios = metadata.get("audios", {})
+            skipped_type = 0
             for audio_id, info in audios.items():
                 filename = info.get("filename", "")
                 gt_text = info.get("ground_truth_text", "")
                 if not filename or not gt_text:
+                    continue
+                # 仅加载 speech 类型参考文本：音乐参考的 ASR 转录是乱码
+                # （如「你步」），一旦进入文本匹配会在人声录音中强行匹配
+                # 切分出音乐片段（2026-11 实际故障）。
+                if info.get("audio_type", "speech") != "speech":
+                    skipped_type += 1
                     continue
                 filepath = os.path.join(target_dir, filename)
                 if not os.path.exists(filepath):
@@ -409,7 +418,8 @@ class WeNetSegmentationMatcher:
                 logger.info(f"[WeNet匹配] 加载参考文本: {filename} ({len(gt_text)}字, "
                            f"head_sil={head_sil:.3f}s, tail_sil={tail_sil:.3f}s)")
 
-            logger.info(f"[WeNet匹配] 共加载 {count}/{len(audios)} 个参考文本")
+            logger.info(f"[WeNet匹配] 共加载 {count}/{len(audios)} 个参考文本"
+                        f"（跳过 {skipped_type} 个非 speech 类型）")
             self._initialized = count > 0
 
             # 如果模型已加载，计算参考音频自身的首字时间戳（用于精确偏移修正）
@@ -704,7 +714,9 @@ class WeNetSegmentationMatcher:
                 n_chars=ep - sp + 1,
                 wer=rm["wer"],
                 wcorr=rm["wcorr"],
-                method="asr_text_dtw"
+                method="asr_text_dtw",
+                char_start=sp,
+                char_end=ep
             )
             final_matches.append(segment)
 
@@ -794,7 +806,9 @@ class WeNetSegmentationMatcher:
                         "wer": m.wer,
                         "wcorr": m.wcorr,
                         "n_chars": m.n_chars,
-                        "method": m.method
+                        "method": m.method,
+                        "char_start": m.char_start,
+                        "char_end": m.char_end
                     }
                     for m in segment_matches
                 ],
@@ -807,6 +821,119 @@ class WeNetSegmentationMatcher:
                     f"best={result['ref_name']} @ {result['offset']:.2f}s, "
                     f"WER={result['wer']:.3f}")
         return result
+
+    # ---- 低阈值重对齐（供主匹配器降档补缺调用）----
+
+    def rematch_missing_refs(self, test_audio_path: str,
+                             missing_refs: List[str],
+                             occupied_ranges: List[Tuple[int, int]],
+                             min_confidence: float = 0.05) -> List[SegmentMatch]:
+        """
+        对主匹配轮未找到的参考段做低阈值文本DTW重对齐
+
+        主匹配轮（match_segments）用0.15阈值 + 高置信度优先占位策略，
+        强噪声下真实段的对齐置信度常在0.15~0.35随机波动被过滤；但文本
+        DTW给出的字符时间戳位置依然是准的（实测偏差<0.1s，远优于声学
+        DTW帧级定位的~2s误差）。此方法仅对缺失段重做对齐，低阈值收编，
+        已匹配段的字符范围作为占用约束校验防重叠。
+
+        转写结果按音频路径缓存复用（主匹配轮已转写过的直接复用，
+        不重复跑ASR）。
+
+        Args:
+            test_audio_path: 测试音频路径
+            missing_refs: 缺失的参考段名称列表（如 ['ref_002.wav']）
+            occupied_ranges: 已匹配段占用的字符范围 [(start,end),...]（含端点）
+            min_confidence: 重对齐最低置信度阈值（默认0.05，仅过滤完全乱匹配）
+
+        Returns:
+            重对齐成功的 SegmentMatch 列表（空列表=重对齐无收获）
+        """
+        if not self._model or not self._ref_texts:
+            return []
+        if not missing_refs:
+            return []
+
+        # 转写缓存（按路径；进程内音频通常只匹配一次，缓存防止重复ASR）
+        if not hasattr(self, '_transcription_cache'):
+            self._transcription_cache = {}
+        transcription = self._transcription_cache.get(test_audio_path)
+        if transcription is None:
+            transcription = self.transcribe(test_audio_path)
+            if transcription is None or not transcription.chars:
+                return []
+            self._transcription_cache[test_audio_path] = transcription
+
+        test_chars = transcription.chars
+        test_times = transcription.timestamps
+        M = len(test_chars)
+        if not test_times or M == 0:
+            return []
+
+        # 已占用字符位置（主匹配轮已匹配的段）
+        occupied = [False] * M
+        for s, e in occupied_ranges:
+            for k in range(max(0, s), min(M, e + 1)):
+                occupied[k] = True
+
+        results = []
+        for rn in missing_refs:
+            ref = self._ref_texts.get(rn)
+            if ref is None:
+                continue
+            try:
+                alignment = self._text_aligner.align(ref.text, test_chars)
+            except Exception:
+                continue
+            if alignment is None:
+                continue
+            if alignment["confidence"] < min_confidence:
+                logger.info(f"[WeNet重对齐] 置信度不足: {rn} "
+                            f"conf={alignment['confidence']:.3f} < {min_confidence}")
+                continue
+
+            sp = max(0, min(alignment["start_pos"], M - 1))
+            ep = max(sp, min(alignment["end_pos"], M - 1))
+
+            # 位置一致性校验：重对齐段不能与已匹配段大面积重叠
+            # （子序列DTW起点在噪声插入段附近会有些许渗漏，允许≤50%交叠）
+            overlap_chars = sum(1 for k in range(sp, ep + 1) if occupied[k])
+            seg_len = ep - sp + 1
+            if seg_len > 0 and overlap_chars / seg_len > 0.5:
+                logger.info(f"[WeNet重对齐] 位置校验失败: {rn} chars=[{sp}:{ep}] "
+                            f"与已匹配段重叠{overlap_chars}/{seg_len}")
+                continue
+
+            # 时间换算（与match_segments相同的偏移修正逻辑）
+            start_time_raw = test_times[sp] if sp < len(test_times) else 0.0
+            end_time = (test_times[ep] + self._frame_shift
+                        if ep < len(test_times)
+                        else test_times[-1] + self._frame_shift)
+            ref_first = (ref.ref_first_char_time
+                         if ref.ref_first_char_time > 0 else 0.0)
+            if ref_first > 0:
+                start_time = max(0.0, start_time_raw - ref_first)
+            else:
+                head_sil = ref.head_silence if hasattr(ref, 'head_silence') else 0.0
+                start_time = max(0.0, start_time_raw - head_sil)
+
+            seg = SegmentMatch(
+                ref_name=ref.ref_name,
+                ref_file=ref.ref_file,
+                offset=start_time,
+                duration=end_time - start_time,
+                confidence=alignment["confidence"],
+                n_chars=ep - sp + 1,
+                wer=alignment["wer"],
+                wcorr=alignment["wcorr"],
+                method="asr_text_dtw_relaxed"
+            )
+            results.append(seg)
+            logger.info(f"[WeNet重对齐] ✓ {rn}: offset={start_time:.2f}s "
+                        f"dur={seg.duration:.1f}s chars=[{sp}:{ep}] "
+                        f"conf={seg.confidence:.3f} WER={seg.wer:.3f}")
+
+        return results
 
     # ---- 批量处理 ----
 

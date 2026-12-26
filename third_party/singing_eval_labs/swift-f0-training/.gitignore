@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+
+# Data and runs other than the shipped one
+dataset/
+runs/*/
+!runs/seed1/
+runs/seed1/epochs/
+
+# Local web build dependencies (versions are specified in README.md)
+/onnxruntime/
+/protoc/
+node_modules/
+/package.json
+/package-lock.json
+
+# Web compiler cache and deployment output
+.web-build/
+dist/
+.swiftf0-web.*/
+
